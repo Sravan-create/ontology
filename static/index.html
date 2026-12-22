@@ -965,6 +965,7 @@
           </select>
         </label>
         <span class="pill">KG: <strong id="statKG">-</strong></span>
+        <button id="openMcpDbModalBtn" class="btn btn-sm" type="button">MCP Database</button>
         <button id="openUploadModalBtn" class="btn btn-sm" type="button">Upload Workbook</button>
         <button id="toggleDeckBtn" class="btn btn-deck btn-sm" type="button">Ontology &amp; KG 3D</button>
       </div>
@@ -1073,6 +1074,30 @@
       </aside>
     </div>
   </div>
+
+  <!-- MCP DATABASE & ONTOLOGY MODAL -->
+  <dialog id="mcpDbModal" class="upload-dialog" aria-labelledby="mcpDbModalTitle">
+    <div class="modal-header">
+      <h2 id="mcpDbModalTitle">Natural Language MCP Database &amp; Ontology</h2>
+      <div style="display:flex; gap:8px; align-items:center;">
+        <button id="mcpBuildOntologyBtn" class="btn btn-primary btn-sm" type="button" style="display:none;">Build Ontology &amp; KG</button>
+        <button id="mcpHistoryBtn" class="btn btn-sm" type="button">History (0)</button>
+        <button id="mcpNewConnBtn" class="btn btn-sm" type="button">New Connection</button>
+        <button id="closeMcpDbModalBtn" class="btn btn-sm" type="button">Close</button>
+      </div>
+    </div>
+    <div class="modal-body" style="gap:10px;">
+      <div id="mcpDbChips" style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+        <span style="font-size:11.5px; color:var(--muted); font-weight:600;">Available DBs:</span>
+      </div>
+      <div id="mcpHistoryDrawer" style="display:none; max-height:140px; overflow-y:auto; border:1px solid var(--border); border-radius:8px; padding:8px; background:var(--panel-2);"></div>
+      <div id="mcpChatThread" style="height:310px; overflow-y:auto; border:1px solid var(--border); border-radius:10px; padding:12px; display:flex; flex-direction:column; gap:10px; background:var(--bg);"></div>
+      <form id="mcpChatForm" class="ask-row" style="margin-top:2px;">
+        <input id="mcpChatInput" class="ask-input" type="text" placeholder="Connect to PostgreSQL/MSSQL/MySQL/Oracle, run DBA commands, or ask 'create ontology'..." autocomplete="off" />
+        <button id="mcpSendBtn" class="btn btn-primary" type="submit">Send</button>
+      </form>
+    </div>
+  </dialog>
 
   <!-- WORKBOOK UPLOAD & AGENTIC INGESTION MODAL -->
   <dialog id="uploadModal" class="upload-dialog" aria-labelledby="uploadModalTitle">
@@ -2230,6 +2255,241 @@
 
     init3DGraph();
     loadAllData();
+
+    // ── MCP Database & Ontology Modal Logic ──────────────────────────────────
+    const MCP_STORAGE_KEY = "ontology_mcp_db_sessions_v1";
+    let mcpCatalog = [];
+    let mcpGreeting = "Here are the available databases you can connect via MCP.";
+    let mcpSessions = [];
+    try { mcpSessions = JSON.parse(localStorage.getItem(MCP_STORAGE_KEY) || "[]") || []; } catch { mcpSessions = []; }
+    let mcpActiveSessionId = mcpSessions[0]?.id || `mcp_chat_${Date.now()}`;
+    let mcpMessages = mcpSessions[0]?.messages?.length ? mcpSessions[0].messages : [{ role: "assistant", content: mcpGreeting }];
+    let mcpDraftId = null;
+    let mcpDraftConn = null;
+    let mcpConnectedId = mcpSessions[0]?.connectedIntegrationId || null;
+
+    function maskClientText(raw) {
+      return raw
+        .replace(/([a-zA-Z+]+:\/\/[^:\s/@]+:)([^@\s]+)(@)/g, "$1••••••$3")
+        .replace(/\b(password|passwd|pwd|secret|token)\b(\s+(?:(?:is|=|:)\s*)?|\s*[=:]\s*)(["']?)([^\s,;'"`]+)\3/gi, "$1$2$3••••••$3");
+    }
+
+    function saveMcpSession() {
+      if (!mcpMessages.some((m) => m.role === "user")) return;
+      const rep = mcpMessages.find((m) => m.permissionReport?.databaseName)?.permissionReport;
+      const title = rep ? `${rep.engine.toUpperCase()} — ${rep.databaseName}` : (mcpConnectedId || mcpMessages.find((m) => m.role === "user")?.content.slice(0, 40) || "DB Chat");
+      const entry = { id: mcpActiveSessionId, title, updatedAt: new Date().toISOString(), connectedIntegrationId: mcpConnectedId, messages: mcpMessages };
+      mcpSessions = [entry, ...mcpSessions.filter((s) => s.id !== mcpActiveSessionId)].slice(0, 25);
+      try { localStorage.setItem(MCP_STORAGE_KEY, JSON.stringify(mcpSessions)); } catch {}
+      renderMcpHistory();
+    }
+
+    function renderMcpHistory() {
+      el("mcpHistoryBtn").textContent = `History (${mcpSessions.length})`;
+      const drawer = el("mcpHistoryDrawer");
+      if (!mcpSessions.length) {
+        drawer.innerHTML = `<div style="font-size:12px; color:var(--muted);">No saved sessions yet.</div>`;
+        return;
+      }
+      drawer.innerHTML = mcpSessions.map((s) => `
+        <div style="display:flex; justify-content:space-between; align-items:center; padding:4px 6px; border-radius:6px; margin-bottom:4px; background:${s.id === mcpActiveSessionId ? "rgba(37,99,235,0.1)" : "transparent"};">
+          <button type="button" onclick="window.__selectMcpSession('${s.id}')" style="border:none; background:none; text-align:left; cursor:pointer; flex:1; font-size:12px; color:var(--text);">
+            <strong>${s.title}</strong> <span style="color:var(--muted); font-size:11px;">(${new Date(s.updatedAt).toLocaleString()})</span>
+          </button>
+          <button type="button" onclick="window.__deleteMcpSession('${s.id}')" style="border:none; background:none; cursor:pointer; color:var(--danger); font-size:11px;">Delete</button>
+        </div>
+      `).join("");
+    }
+
+    window.__selectMcpSession = (sid) => {
+      const s = mcpSessions.find((x) => x.id === sid);
+      if (!s) return;
+      mcpActiveSessionId = s.id;
+      mcpMessages = s.messages;
+      mcpConnectedId = s.connectedIntegrationId || null;
+      mcpDraftId = null;
+      mcpDraftConn = null;
+      el("mcpHistoryDrawer").style.display = "none";
+      renderMcpChat();
+    };
+
+    window.__deleteMcpSession = (sid) => {
+      mcpSessions = mcpSessions.filter((s) => s.id !== sid);
+      try { localStorage.setItem(MCP_STORAGE_KEY, JSON.stringify(mcpSessions)); } catch {}
+      if (sid === mcpActiveSessionId) el("mcpNewConnBtn").click();
+      else renderMcpHistory();
+    };
+
+    function formatSimpleMd(txt) {
+      return String(txt || "")
+        .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+        .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+        .replace(/`([^`]+)`/g, "<code style='background:rgba(0,0,0,0.06);padding:1px 4px;border-radius:4px;'>$1</code>")
+        .replace(/\n/g, "<br>");
+    }
+
+    function renderMcpChat() {
+      el("mcpBuildOntologyBtn").style.display = mcpConnectedId ? "inline-flex" : "none";
+      const box = el("mcpChatThread");
+      box.innerHTML = mcpMessages.map((m) => {
+        const isUser = m.role === "user";
+        const perm = m.permissionReport ? `
+          <div style="margin-top:8px; padding:8px 10px; border:1px solid var(--border); border-radius:8px; background:var(--panel);">
+            <div style="font-weight:700; color:#059669; margin-bottom:4px;">Connected: ${m.permissionReport.databaseName} (${m.permissionReport.accessLevel.toUpperCase()})</div>
+            <div style="font-size:11px; color:var(--muted);">Privileges: ${(m.permissionReport.privileges || []).slice(0, 12).join(", ") || "Verified"}</div>
+          </div>` : "";
+        return `
+          <div style="display:flex; justify-content:${isUser ? "flex-end" : "flex-start"};">
+            <div style="max-width:85%; padding:8px 12px; border-radius:10px; font-size:12.5px; line-height:1.45; ${isUser ? "background:#0f172a; color:#ffffff;" : "background:var(--panel-2); color:var(--text); border:1px solid var(--border);"}">
+              ${formatSimpleMd(m.content)}${perm}
+            </div>
+          </div>`;
+      }).join("");
+      box.scrollTop = box.scrollHeight;
+      renderMcpHistory();
+    }
+
+    function applyOntologyUpdateFromDb(ontData) {
+      if (!ontData) return;
+      focusNodeIds.clear();
+      highlightedSet.clear();
+      el("resetHighlightBtn").style.display = "none";
+      if (ontData.ontology) graphData.ontology = ontData.ontology;
+      if (ontData.kg) graphData.kg = ontData.kg;
+      if (ontData.state) applyState(ontData.state);
+      shouldAutoFit = true;
+      renderActiveGraph();
+    }
+
+    async function loadMcpCatalog() {
+      try {
+        const res = await fetch("/api/mcp/db/catalog");
+        const data = await res.json();
+        mcpCatalog = data.databases || [];
+        mcpGreeting = data.greeting || mcpGreeting;
+        if (mcpMessages.length === 1 && mcpMessages[0].role === "assistant") {
+          mcpMessages[0].content = mcpGreeting;
+        }
+        el("mcpDbChips").innerHTML = `<span style="font-size:11.5px; color:var(--muted); font-weight:600;">Available DBs:</span>` +
+          mcpCatalog.map((d) => `<button type="button" class="btn btn-xs" onclick="document.getElementById('mcpChatInput').value='${d.examplePrompt.replace(/'/g, "\\'")}'">${d.shortLabel}</button>`).join("");
+        renderMcpChat();
+      } catch {}
+    }
+
+    el("openMcpDbModalBtn").addEventListener("click", () => {
+      loadMcpCatalog();
+      renderMcpChat();
+      el("mcpDbModal").showModal();
+    });
+    el("closeMcpDbModalBtn").addEventListener("click", () => el("mcpDbModal").close());
+    el("mcpHistoryBtn").addEventListener("click", () => {
+      const d = el("mcpHistoryDrawer");
+      d.style.display = d.style.display === "none" ? "block" : "none";
+    });
+    el("mcpNewConnBtn").addEventListener("click", () => {
+      mcpDraftId = null;
+      mcpDraftConn = null;
+      mcpConnectedId = null;
+      mcpActiveSessionId = `mcp_chat_${Date.now()}`;
+      mcpMessages = [{ role: "assistant", content: mcpGreeting }];
+      el("mcpHistoryDrawer").style.display = "none";
+      renderMcpChat();
+    });
+
+    async function buildOntologyAndReturnToMain(integrationId, dbLabel) {
+      if (!integrationId) return;
+      el("mcpBuildOntologyBtn").disabled = true;
+      mcpMessages.push({
+        role: "assistant",
+        content: "Building Ontology & Knowledge Graph from connected database tables...",
+      });
+      renderMcpChat();
+      try {
+        const res = await fetch("/api/mcp/db/ontology", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ integrationId }),
+        });
+        const ontData = await res.json();
+        if (!res.ok) throw new Error(ontData.detail || "Ontology build failed");
+        applyOntologyUpdateFromDb(ontData);
+        await loadAllData();
+        mcpMessages.push({
+          role: "assistant",
+          content: ontData.summary || "Ontology & Knowledge Graph updated from database!",
+        });
+        saveMcpSession();
+        renderMcpChat();
+        if (el("askStatus")) {
+          el("askStatus").textContent = `Connected to ${dbLabel || integrationId} — Ontology & KG ready (${ontData.kg_nodes ?? 0} nodes)`;
+        }
+        el("mcpDbModal").close();
+      } catch (err) {
+        mcpMessages.push({ role: "assistant", content: `Ontology build error: ${err.message}` });
+        saveMcpSession();
+        renderMcpChat();
+      } finally {
+        el("mcpBuildOntologyBtn").disabled = false;
+      }
+    }
+
+    el("mcpBuildOntologyBtn").addEventListener("click", async () => {
+      await buildOntologyAndReturnToMain(mcpConnectedId, mcpConnectedId);
+    });
+
+    el("mcpChatForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const raw = el("mcpChatInput").value.trim();
+      if (!raw) return;
+      const onlyPass = mcpDraftConn?.missingFields?.length === 1 && mcpDraftConn.missingFields[0] === "password" && !/\s/.test(raw);
+      mcpMessages.push({ role: "user", content: onlyPass ? "••••••" : maskClientText(raw) });
+      el("mcpChatInput").value = "";
+      el("mcpSendBtn").disabled = true;
+      renderMcpChat();
+      try {
+        const res = await fetch("/api/mcp/db/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            message: raw,
+            draftId: mcpDraftId,
+            draftConnection: mcpDraftConn,
+            connectedIntegrationId: mcpConnectedId,
+            history: mcpMessages.slice(-20).map((m) => ({ role: m.role, content: m.content })),
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Request failed");
+        if (data.status === "connected") {
+          mcpDraftId = null;
+          mcpDraftConn = null;
+          if (data.integrationId) mcpConnectedId = data.integrationId;
+          mcpMessages.push({ role: "assistant", content: data.assistantMessage, permissionReport: data.permissionReport });
+          saveMcpSession();
+          renderMcpChat();
+
+          if (data.permissionReport && data.integrationId) {
+            await buildOntologyAndReturnToMain(data.integrationId, data.permissionReport.databaseName);
+            return;
+          }
+          if (data.ontologyBuilt && data.ontologyResult) {
+            applyOntologyUpdateFromDb({ ...data.ontologyResult, state: data.ontologyResult.state });
+            await loadAllData();
+            el("mcpDbModal").close();
+          }
+        } else {
+          mcpDraftId = data.draftId || null;
+          mcpDraftConn = data.extractedConnection || null;
+          mcpMessages.push({ role: "assistant", content: data.assistantMessage, permissionReport: data.permissionReport });
+        }
+      } catch (err) {
+        mcpMessages.push({ role: "assistant", content: `Error: ${err.message}` });
+      } finally {
+        el("mcpSendBtn").disabled = false;
+        saveMcpSession();
+        renderMcpChat();
+      }
+    });
   </script>
 </body>
 </html>
