@@ -362,6 +362,60 @@
       color: var(--accent-2);
       border: 1px solid #c7d2fe;
     }
+    .badge-verified {
+      background: #ecfdf5;
+      color: #059669;
+      border: 1px solid #a7f3d0;
+    }
+    .badge-review {
+      background: #fffbeb;
+      color: #d97706;
+      border: 1px solid #fde68a;
+    }
+    .verifier-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+    }
+    @media (max-width: 900px) {
+      .verifier-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+    .verifier-card {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      background: var(--bg);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .verifier-card-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .verifier-name {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text);
+    }
+    .verifier-meta {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .verifier-detail {
+      font-size: 12px;
+      color: var(--text-2);
+      line-height: 1.45;
+    }
     .exec-answer-box {
       background: linear-gradient(180deg, #ffffff 0%, #f8fafc 100%);
       border: 1px solid #dbeafe;
@@ -1020,7 +1074,10 @@
         <section id="answerCard" class="card" style="display:none;">
           <div class="card-title">
             <span>Executive Response</span>
-            <span id="modeBadge" class="badge"></span>
+            <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+              <span id="verifyBadge" class="badge" style="display:none;"></span>
+              <span id="modeBadge" class="badge"></span>
+            </div>
           </div>
           <div id="answerBody"></div>
           <div id="traceArea"></div>
@@ -1118,6 +1175,7 @@
       "Traversing Relevant KG...",
       "Generating SQL Query...",
       "Synthesizing Answer...",
+      "Running Parallel Verifier Swarm (3 Specialist Agents)...",
     ];
 
     const MODEL_LABELS = {
@@ -1725,6 +1783,16 @@
       badge.textContent = data.mode === "sql" ? "SQL + ONTOLOGY" : "KNOWLEDGE GRAPH";
       badge.className = "badge " + (data.mode === "sql" ? "badge-sql" : "badge-kg");
 
+      const vBadge = el("verifyBadge");
+      if (data.verification && data.verification.overall_status) {
+        const isVerified = data.verification.overall_status === "VERIFIED";
+        vBadge.textContent = `${data.verification.overall_status} · ${data.verification.accuracy_score ?? 100}%`;
+        vBadge.className = "badge " + (isVerified ? "badge-verified" : "badge-review");
+        vBadge.style.display = "inline-block";
+      } else {
+        vBadge.style.display = "none";
+      }
+
       const body = el("answerBody");
       body.replaceChildren();
 
@@ -1814,6 +1882,63 @@
         jumpBar.appendChild(btnReset);
 
         detailsBody.appendChild(jumpBar);
+      }
+
+      // Parallel Specialist Verifier Swarm (3 Agents)
+      if (data.verification && Array.isArray(data.verification.agents) && data.verification.agents.length > 0) {
+        const vSec = document.createElement("div");
+        vSec.className = "sub-section";
+        const vh = document.createElement("div");
+        vh.className = "sub-header";
+        const vt = document.createElement("span");
+        vt.className = "sub-title";
+        vt.textContent = `Parallel Specialist Verifier Swarm (${data.verification.agents.length} Agents)`;
+        vh.appendChild(vt);
+
+        const vOverall = document.createElement("span");
+        const isAllPass = data.verification.overall_status === "VERIFIED";
+        vOverall.className = "badge " + (isAllPass ? "badge-verified" : "badge-review");
+        vOverall.textContent = `${data.verification.overall_status} · ${data.verification.accuracy_score}%`;
+        vh.appendChild(vOverall);
+        vSec.appendChild(vh);
+
+        const grid = document.createElement("div");
+        grid.className = "verifier-grid";
+        for (const ag of data.verification.agents) {
+          const card = document.createElement("div");
+          card.className = "verifier-card";
+
+          const top = document.createElement("div");
+          top.className = "verifier-card-top";
+          const name = document.createElement("span");
+          name.className = "verifier-name";
+          name.textContent = ag.agent || "Specialist Verifier";
+          top.appendChild(name);
+
+          const pill = document.createElement("span");
+          const isPass = ag.status === "PASS";
+          pill.className = "badge " + (isPass ? "badge-verified" : "badge-review");
+          pill.textContent = `${ag.status || "PASS"} · ${ag.score ?? 100}%`;
+          top.appendChild(pill);
+          card.appendChild(top);
+
+          const meta = document.createElement("div");
+          meta.className = "verifier-meta";
+          const modelTag = document.createElement("span");
+          modelTag.className = "item-tag";
+          modelTag.textContent = ag.model || "model";
+          meta.appendChild(modelTag);
+          card.appendChild(meta);
+
+          const det = document.createElement("div");
+          det.className = "verifier-detail";
+          det.textContent = ag.detail || "";
+          card.appendChild(det);
+
+          grid.appendChild(card);
+        }
+        vSec.appendChild(grid);
+        detailsBody.appendChild(vSec);
       }
 
       // Agentic Steps
