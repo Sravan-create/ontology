@@ -1,0 +1,2235 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Flight Ops Ontology &amp; 3D Knowledge Graph Studio</title>
+  <script src="https://unpkg.com/three@0.160.0/build/three.min.js"></script>
+  <script src="https://unpkg.com/three-spritetext@1.9.6/dist/three-spritetext.min.js"></script>
+  <script src="https://unpkg.com/3d-force-graph@1.73.4/dist/3d-force-graph.min.js"></script>
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --panel: #ffffff;
+      --panel-2: #f1f5f9;
+      --border: #e2e8f0;
+      --border-hi: #cbd5e1;
+      --text: #0f172a;
+      --text-2: #334155;
+      --muted: #64748b;
+      --accent: #2563eb;
+      --accent-2: #4f46e5;
+      --accent-soft: #eff6ff;
+      --ok: #059669;
+      --ok-soft: #ecfdf5;
+      --warn: #d97706;
+      --danger: #dc2626;
+      --danger-soft: #fef2f2;
+      --radius: 12px;
+      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+      --shadow-md: 0 4px 14px rgba(15, 23, 42, 0.09);
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+    }
+    .app-shell {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      overflow: hidden;
+    }
+
+    /* Executive Header */
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 22px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      box-shadow: var(--shadow-sm);
+      flex-shrink: 0;
+      flex-wrap: wrap;
+      z-index: 20;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .brand-mark {
+      width: 30px;
+      height: 30px;
+      border-radius: 8px;
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #ffffff;
+      font-weight: 800;
+      font-size: 13px;
+      letter-spacing: 0.5px;
+      box-shadow: 0 2px 6px rgba(37, 99, 235, 0.25);
+    }
+    .brand-text h1 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--text);
+      letter-spacing: -0.01em;
+    }
+    .brand-text span {
+      display: block;
+      font-size: 11px;
+      color: var(--muted);
+      font-weight: 500;
+    }
+    .status-strip {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 12px;
+      white-space: nowrap;
+    }
+    .pill strong { color: var(--text); font-weight: 600; }
+    .model-select {
+      border: 1px solid var(--border-hi);
+      background: var(--panel);
+      color: var(--text);
+      font-size: 12px;
+      font-weight: 600;
+      border-radius: 6px;
+      padding: 2px 6px;
+      cursor: pointer;
+      outline: none;
+    }
+    .model-select:focus { border-color: var(--accent); }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 8px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border-hi);
+      background: var(--panel);
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s, color 0.15s, transform 0.08s;
+    }
+    .btn:hover { background: var(--panel-2); border-color: var(--accent); color: var(--accent); }
+    .btn:active { transform: translateY(1px); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-primary {
+      background: linear-gradient(135deg, var(--accent), var(--accent-2));
+      border-color: transparent;
+      color: #ffffff;
+      box-shadow: 0 1px 3px rgba(37, 99, 235, 0.25);
+    }
+    .btn-primary:hover {
+      background: linear-gradient(135deg, #1d4ed8, #4338ca);
+      border-color: transparent;
+      color: #ffffff;
+    }
+    .btn-deck {
+      background: var(--accent-soft);
+      border-color: #bfdbfe;
+      color: var(--accent);
+    }
+    .btn-deck:hover {
+      background: #dbeafe;
+      border-color: var(--accent);
+    }
+    .btn-indigo {
+      background: #eef2ff;
+      border-color: #c7d2fe;
+      color: var(--accent-2);
+    }
+    .btn-indigo:hover {
+      background: #e0e7ff;
+      border-color: var(--accent-2);
+      color: var(--accent-2);
+    }
+    .btn-sm { padding: 5px 10px; font-size: 12px; }
+    .btn-xs { padding: 3px 8px; font-size: 11px; border-radius: 6px; }
+
+    /* Main Split Workspace */
+    .workspace {
+      display: flex;
+      flex: 1;
+      min-height: 0;
+      overflow: hidden;
+    }
+    .main-pane {
+      flex: 1;
+      min-width: 360px;
+      overflow-y: auto;
+      padding: 20px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .side-deck {
+      width: 52%;
+      min-width: 440px;
+      border-left: 1px solid var(--border);
+      background: var(--bg);
+      display: flex;
+      flex-direction: column;
+      transition: width 0.2s ease;
+    }
+    .side-deck.collapsed { display: none; }
+    .side-deck.expanded {
+      position: fixed;
+      inset: 59px 0 0 0;
+      width: 100%;
+      z-index: 40;
+      border-left: none;
+    }
+
+    /* Cards */
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+      box-shadow: var(--shadow-sm);
+    }
+    .card-title {
+      margin: 0 0 12px 0;
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.6px;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    /* Ask Form */
+    .ask-row {
+      display: flex;
+      gap: 10px;
+    }
+    .ask-input {
+      flex: 1;
+      padding: 10px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border-hi);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 14px;
+      outline: none;
+      transition: border-color 0.15s, box-shadow 0.15s;
+    }
+    .ask-input:focus {
+      border-color: var(--accent);
+      background: var(--panel);
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
+    }
+    .chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 12px;
+    }
+    .chip {
+      padding: 5px 11px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text-2);
+      font-size: 12px;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s, color 0.15s;
+      text-align: left;
+    }
+    .chip:hover {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+
+    /* Live Processing Animation Card */
+    .processing-card {
+      display: none;
+      align-items: center;
+      gap: 18px;
+      background: linear-gradient(135deg, #ffffff 0%, #eff6ff 100%);
+      border: 1px solid #bfdbfe;
+      border-radius: var(--radius);
+      padding: 18px;
+      box-shadow: var(--shadow-sm);
+    }
+    .processing-card.visible {
+      display: flex;
+    }
+    .mini-graph-anim {
+      width: 150px;
+      height: 82px;
+      flex-shrink: 0;
+      border-radius: 10px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      padding: 4px;
+    }
+    @keyframes nodeOrbitA {
+      0%, 100% { transform: translate(0px, 0px); }
+      50% { transform: translate(6px, -5px); }
+    }
+    @keyframes nodeOrbitB {
+      0%, 100% { transform: translate(0px, 0px); }
+      50% { transform: translate(-6px, 5px); }
+    }
+    @keyframes nodePulse {
+      0%, 100% { opacity: 0.55; r: 5.5; }
+      50% { opacity: 1; r: 7.2; }
+    }
+    @keyframes edgePulse {
+      0%, 100% { stroke-opacity: 0.25; }
+      50% { stroke-opacity: 0.9; }
+    }
+    .anim-node-a { animation: nodeOrbitA 2.2s ease-in-out infinite; }
+    .anim-node-b { animation: nodeOrbitB 2.6s ease-in-out infinite; }
+    .anim-pulse { animation: nodePulse 1.6s ease-in-out infinite; }
+    .anim-edge { animation: edgePulse 1.8s ease-in-out infinite; }
+    .proc-info {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+    }
+    .proc-title {
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.6px;
+      color: var(--accent);
+    }
+    .proc-stage {
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .proc-sub {
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    /* Executive Answer Area */
+    .badge {
+      display: inline-block;
+      padding: 3px 9px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+    }
+    .badge-sql {
+      background: var(--ok-soft);
+      color: var(--ok);
+      border: 1px solid #a7f3d0;
+    }
+    .badge-kg {
+      background: #eef2ff;
+      color: var(--accent-2);
+      border: 1px solid #c7d2fe;
+    }
+    .exec-answer-box {
+      background: linear-gradient(180deg, #ffffff 0%, #f8fafc 100%);
+      border: 1px solid #dbeafe;
+      border-left: 4px solid var(--accent);
+      border-radius: 10px;
+      padding: 14px 16px;
+      font-size: 15px;
+      font-weight: 500;
+      line-height: 1.6;
+      color: var(--text);
+      white-space: pre-wrap;
+    }
+    .error-box {
+      background: var(--danger-soft);
+      border: 1px solid #fecaca;
+      border-left: 4px solid var(--danger);
+      border-radius: 8px;
+      padding: 12px 14px;
+      color: var(--danger);
+      font-size: 13px;
+      font-weight: 500;
+    }
+
+    /* Tables */
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      margin-top: 12px;
+      background: var(--panel);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    th, td {
+      padding: 9px 12px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    th {
+      background: var(--panel-2);
+      color: var(--text-2);
+      font-weight: 700;
+      font-size: 12px;
+    }
+    tr:last-child td { border-bottom: none; }
+    tr:hover td { background: #f8fafc; }
+
+    /* Collapsible Agentic & SQL Details */
+    .agentic-details {
+      margin-top: 14px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--bg);
+      overflow: hidden;
+    }
+    .agentic-details > summary {
+      cursor: pointer;
+      padding: 10px 14px;
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text-2);
+      background: var(--panel-2);
+      user-select: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .agentic-details > summary:hover { color: var(--accent); }
+    .details-body {
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .graph-jump-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--panel);
+      border: 1px solid #dbeafe;
+    }
+    .graph-jump-label {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text-2);
+      margin-right: auto;
+    }
+    .sub-section {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--panel);
+      padding: 12px;
+    }
+    .sub-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+      flex-wrap: wrap;
+    }
+    .sub-title {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text-2);
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+    }
+    .sub-actions {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+    .sql-box {
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      color: #1e3a8a;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      margin: 0;
+    }
+    .steps-list {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .step-item {
+      display: flex;
+      gap: 10px;
+      align-items: flex-start;
+      padding: 7px 10px;
+      border-radius: 6px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      font-size: 12px;
+    }
+    .step-num {
+      flex-shrink: 0;
+      width: 20px;
+      height: 20px;
+      border-radius: 50%;
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 700;
+      font-size: 11px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .step-name {
+      font-weight: 700;
+      color: var(--text);
+      margin-right: 6px;
+    }
+    .step-detail { color: var(--muted); }
+
+    /* Clickable Retrieved Items */
+    .clickable-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin: 0;
+      padding: 0;
+      list-style: none;
+    }
+    .retrieved-item-btn {
+      width: 100%;
+      text-align: left;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 12px;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .retrieved-item-btn:hover {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+    .retrieved-item-btn.active {
+      border-color: var(--accent);
+      background: #dbeafe;
+      box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.15);
+    }
+    .item-meta {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-weight: 700;
+      color: var(--accent-2);
+      font-size: 11px;
+    }
+    .item-tag {
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: var(--panel);
+      border: 1px solid var(--border-hi);
+      color: var(--text-2);
+      font-size: 10px;
+      text-transform: uppercase;
+    }
+    .item-content {
+      color: var(--text-2);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
+      white-space: pre-wrap;
+    }
+    .facts-list {
+      margin: 0;
+      padding-left: 18px;
+      font-size: 12px;
+      color: var(--text-2);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .facts-list li { margin-bottom: 4px; white-space: pre-wrap; }
+
+    /* Side Deck 3D Controls */
+    .deck-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 14px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+    .tablist {
+      display: flex;
+      gap: 6px;
+    }
+    .tab-btn {
+      padding: 6px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tab-btn[aria-selected="true"] {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+    .deck-toolbar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 14px;
+      background: var(--panel-2);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+    .filter-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border-hi);
+      background: var(--panel);
+      color: var(--text-2);
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      user-select: none;
+    }
+    .filter-pill.off { opacity: 0.35; }
+    .swatch {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      display: inline-block;
+    }
+    .search-group {
+      margin-left: auto;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .search-node {
+      padding: 4px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border-hi);
+      background: var(--panel);
+      color: var(--text);
+      font-size: 12px;
+      width: 155px;
+      outline: none;
+    }
+    .search-node:focus { border-color: var(--accent); }
+    .search-feedback {
+      width: 100%;
+      font-size: 11.5px;
+      font-weight: 600;
+      display: none;
+      padding-top: 2px;
+    }
+    .search-feedback.visible { display: block; }
+    .search-feedback.ok { color: var(--accent); }
+    .search-feedback.err { color: var(--danger); }
+
+    .graph-stage {
+      position: relative;
+      flex: 1;
+      min-height: 360px;
+      overflow: hidden;
+      background: var(--bg);
+    }
+    #graph3d {
+      position: absolute;
+      inset: 0;
+    }
+    .inspector {
+      position: absolute;
+      left: 12px;
+      bottom: 12px;
+      max-width: 340px;
+      max-height: 220px;
+      overflow-y: auto;
+      background: rgba(255, 255, 255, 0.96);
+      backdrop-filter: blur(8px);
+      border: 1px solid var(--border-hi);
+      box-shadow: var(--shadow-md);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 12px;
+      z-index: 10;
+    }
+    .inspector h3 {
+      margin: 0 0 6px 0;
+      font-size: 13px;
+      color: var(--accent);
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .inspector pre {
+      margin: 0;
+      white-space: pre-wrap;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      color: var(--text-2);
+    }
+    .hint-overlay {
+      position: absolute;
+      top: 10px;
+      right: 12px;
+      background: rgba(255, 255, 255, 0.90);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 4px 10px;
+      font-size: 11px;
+      color: var(--muted);
+      pointer-events: none;
+      box-shadow: var(--shadow-sm);
+    }
+
+    /* Upload Modal (<dialog>) */
+    dialog.upload-dialog {
+      border: 1px solid var(--border-hi);
+      border-radius: 14px;
+      padding: 0;
+      width: min(760px, 92vw);
+      max-height: 88vh;
+      background: var(--panel);
+      color: var(--text);
+      box-shadow: 0 20px 45px rgba(15, 23, 42, 0.18);
+    }
+    dialog.upload-dialog::backdrop {
+      background: rgba(15, 23, 42, 0.45);
+      backdrop-filter: blur(3px);
+    }
+    .modal-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel-2);
+    }
+    .modal-header h2 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--text);
+    }
+    .modal-body {
+      padding: 18px;
+      overflow-y: auto;
+      max-height: calc(88vh - 58px);
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .upload-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .file-label {
+      flex: 1;
+      min-width: 220px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 9px 12px;
+      border-radius: 8px;
+      border: 1px dashed var(--border-hi);
+      background: var(--bg);
+      cursor: pointer;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .file-label:hover { border-color: var(--accent); color: var(--accent); }
+    .file-label input { display: none; }
+    .upload-status {
+      font-size: 12.5px;
+      color: var(--ok);
+      font-weight: 600;
+    }
+    .upload-status.err { color: var(--danger); }
+    .report-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 10px;
+    }
+    .agent-card {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      background: var(--bg);
+    }
+    .agent-card h4 {
+      margin: 0 0 6px 0;
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--accent-2);
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+    }
+    .agent-card p {
+      margin: 0;
+      font-size: 12px;
+      color: var(--text-2);
+      white-space: pre-wrap;
+    }
+    .ddl-pre {
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
+      color: #1e3a8a;
+      overflow: auto;
+      max-height: 200px;
+      white-space: pre-wrap;
+      margin: 0;
+    }
+
+    /* Data Sheet Excel Viewer */
+    .data-sheet-pane {
+      display: none;
+      flex-direction: column;
+      flex: 1;
+      min-height: 0;
+      background: var(--bg);
+    }
+    .sheet-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 8px 14px;
+      background: var(--panel-2);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+    .sheet-pill {
+      padding: 4px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border-hi);
+      background: var(--panel);
+      color: var(--text-2);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .sheet-pill:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+    .sheet-pill.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+    .sheet-row-badge {
+      margin-left: auto;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    .excel-grid-wrap {
+      flex: 1;
+      min-height: 0;
+      overflow: auto;
+      background: var(--panel);
+    }
+    .excel-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+    }
+    .excel-table thead th {
+      position: sticky;
+      top: 0;
+      z-index: 2;
+      background: #f1f5f9;
+      color: var(--text);
+      font-weight: 700;
+      border-bottom: 2px solid var(--border-hi);
+      border-right: 1px solid var(--border);
+      padding: 7px 10px;
+    }
+    .excel-table td {
+      padding: 6px 10px;
+      border-bottom: 1px solid var(--border);
+      border-right: 1px solid #f1f5f9;
+      white-space: nowrap;
+      color: var(--text-2);
+    }
+    .excel-table tbody tr:nth-child(even) td {
+      background: #f8fafc;
+    }
+    .excel-table tbody tr:hover td {
+      background: #eff6ff;
+    }
+    .excel-rownum {
+      color: var(--muted);
+      font-weight: 600;
+      text-align: right;
+      background: #f8fafc;
+      width: 42px;
+      user-select: none;
+    }
+
+    @media (max-width: 960px) {
+      .workspace { flex-direction: column; overflow-y: auto; }
+      .side-deck {
+        width: 100%;
+        min-width: 0;
+        height: 520px;
+        border-left: none;
+        border-top: 1px solid var(--border);
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <header>
+      <div class="brand">
+        <div class="brand-mark">FO</div>
+        <div class="brand-text">
+          <h1>Flight Ops Ontology &amp; 3D Knowledge Graph</h1>
+          <span>Agentic AIOps &amp; Semantic Reasoning Studio</span>
+        </div>
+      </div>
+      <div class="status-strip">
+        <span class="pill">File: <strong id="statFile">loading...</strong></span>
+        <label class="pill" for="modelSelect">
+          Model:
+          <select id="modelSelect" class="model-select" aria-label="Select LLM Model">
+            <option value="openai:gpt-4.1-mini">OpenAI gpt-4.1-mini (Fast API)</option>
+            <option value="openai:gpt-4o-mini">OpenAI gpt-4o-mini (Fast API)</option>
+            <option value="gemma4:e4b">Ollama gemma4:e4b (Local)</option>
+            <option value="gemma4:e2b">Ollama gemma4:e2b (Local)</option>
+          </select>
+        </label>
+        <span class="pill">KG: <strong id="statKG">-</strong></span>
+        <button id="openUploadModalBtn" class="btn btn-sm" type="button">Upload Workbook</button>
+        <button id="toggleDeckBtn" class="btn btn-deck btn-sm" type="button">Ontology &amp; KG 3D</button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <!-- LEFT / MAIN WORKSPACE: ONLY QUESTION & RESPONSE -->
+      <main class="main-pane">
+        <section class="card">
+          <div class="card-title">
+            <span>Ask Flight Ops AI</span>
+            <span id="askStatus" style="font-size:11px; color:var(--accent); text-transform:none;"></span>
+          </div>
+          <form id="askForm" class="ask-row">
+            <input
+              id="questionInput"
+              class="ask-input"
+              type="text"
+              placeholder="Ask anything (e.g. Which carrier has the worst average departure delay?)"
+              autocomplete="off"
+              required
+            />
+            <button id="askBtn" class="btn btn-primary" type="submit">Ask</button>
+          </form>
+          <div id="demoChips" class="chips"></div>
+        </section>
+
+        <!-- LIVE PROCESSING ANIMATION CARD -->
+        <section id="processingCard" class="processing-card" aria-live="polite" aria-label="Processing Question">
+          <svg class="mini-graph-anim" viewBox="0 0 180 90" aria-hidden="true">
+            <line class="anim-edge" x1="35" y1="24" x2="90" y2="45" stroke="#2563eb" stroke-width="1.6" />
+            <line class="anim-edge" x1="35" y1="68" x2="90" y2="45" stroke="#4f46e5" stroke-width="1.6" />
+            <line class="anim-edge" x1="90" y1="45" x2="145" y2="24" stroke="#059669" stroke-width="1.6" />
+            <line class="anim-edge" x1="90" y1="45" x2="145" y2="68" stroke="#d97706" stroke-width="1.6" />
+            <line class="anim-edge" x1="35" y1="24" x2="145" y2="24" stroke="#94a3b8" stroke-width="1" stroke-dasharray="3 3" />
+            <g class="anim-node-a">
+              <circle cx="35" cy="24" r="6" fill="#2563eb" />
+              <circle cx="145" cy="68" r="6" fill="#d97706" />
+            </g>
+            <g class="anim-node-b">
+              <circle cx="35" cy="68" r="6" fill="#4f46e5" />
+              <circle cx="145" cy="24" r="6" fill="#059669" />
+            </g>
+            <circle class="anim-pulse" cx="90" cy="45" r="7" fill="#2563eb" />
+          </svg>
+          <div class="proc-info">
+            <div class="proc-title">Agentic Pipeline Active</div>
+            <div id="processingStageText" class="proc-stage">Reading Ontology &amp; KPI Rules...</div>
+            <div id="processingModelSub" class="proc-sub">Reasoning with Ontology, SQL &amp; Knowledge Graph</div>
+          </div>
+        </section>
+
+        <section id="answerCard" class="card" style="display:none;">
+          <div class="card-title">
+            <span>Executive Response</span>
+            <span id="modeBadge" class="badge"></span>
+          </div>
+          <div id="answerBody"></div>
+          <div id="traceArea"></div>
+        </section>
+      </main>
+
+      <!-- RIGHT SIDE DECK: 3D ONTOLOGY & KG VISUALIZER -->
+      <aside id="sideDeck" class="side-deck" aria-label="3D Ontology and Knowledge Graph">
+        <div class="deck-header">
+          <div class="tablist" role="tablist" aria-label="Graph and Data View">
+            <button id="tabOntology" class="tab-btn" role="tab" aria-selected="true" type="button">3D Ontology</button>
+            <button id="tabKG" class="tab-btn" role="tab" aria-selected="false" type="button">3D Knowledge Graph</button>
+            <button id="tabData" class="tab-btn" role="tab" aria-selected="false" type="button">Data Sheet</button>
+          </div>
+          <div style="display:flex; gap:6px; align-items:center;">
+            <button id="resetHighlightBtn" class="btn btn-xs" type="button" style="display:none;">Reset Highlight</button>
+            <button id="resetCamBtn" class="btn btn-sm" type="button">Reset View</button>
+            <button id="expandDeckBtn" class="btn btn-sm" type="button">Expand</button>
+          </div>
+        </div>
+
+        <div id="deckToolbar" class="deck-toolbar">
+          <div id="filterBar" style="display:flex; gap:6px; flex-wrap:wrap;"></div>
+          <div class="search-group">
+            <input id="nodeSearch" class="search-node" type="text" placeholder="Find node (e.g. FL004)..." aria-label="Find node in graph" />
+            <button id="findNodeBtn" class="btn btn-xs btn-deck" type="button">Find</button>
+          </div>
+          <div id="searchFeedback" class="search-feedback" role="status" aria-live="polite"></div>
+        </div>
+
+        <div id="graphStage" class="graph-stage">
+          <div id="graph3d"></div>
+          <div class="hint-overlay">Drag: Rotate · Scroll: Zoom · Click node: Inspect</div>
+          <div id="nodeInspector" class="inspector" style="display:none;">
+            <h3>
+              <span id="inspTitle">Node</span>
+              <button id="closeInspBtn" class="btn btn-xs" type="button">x</button>
+            </h3>
+            <pre id="inspBody"></pre>
+          </div>
+        </div>
+
+        <div id="dataSheetPane" class="data-sheet-pane" aria-label="Workbook Data Sheet Viewer">
+          <div class="sheet-bar">
+            <div id="sheetSelectorBar" style="display:flex; gap:6px; flex-wrap:wrap;"></div>
+            <span id="sheetRowBadge" class="sheet-row-badge"></span>
+          </div>
+          <div id="dataSheetGrid" class="excel-grid-wrap"></div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- WORKBOOK UPLOAD & AGENTIC INGESTION MODAL -->
+  <dialog id="uploadModal" class="upload-dialog" aria-labelledby="uploadModalTitle">
+    <div class="modal-header">
+      <h2 id="uploadModalTitle">Workbook Upload &amp; Agentic Ingestion</h2>
+      <button id="closeUploadModalBtn" class="btn btn-sm" type="button">Close</button>
+    </div>
+    <div class="modal-body">
+      <div class="sub-section">
+        <div class="sub-header">
+          <span class="sub-title">Active Workbook Tables</span>
+          <span id="tableSummary" style="font-size:11.5px; color:var(--muted);"></span>
+        </div>
+        <div class="upload-row">
+          <label class="file-label">
+            <input id="excelFileInput" type="file" accept=".xlsx,.xls" />
+            <span id="fileLabelText">Choose a new .xlsx workbook to upload...</span>
+          </label>
+          <button id="updateBtn" class="btn btn-primary" type="button">Update Ontology &amp; KG</button>
+        </div>
+        <div id="uploadStatus" class="upload-status" style="margin-top:8px;"></div>
+      </div>
+
+      <div id="ingestionReportArea" style="display:none; flex-direction:column; gap:12px;"></div>
+    </div>
+  </dialog>
+
+  <script>
+    const NODE_COLORS = {
+      Table: "#2563eb",
+      Rule: "#d97706",
+      Flight: "#2563eb",
+      Airline: "#059669",
+      Airport: "#4f46e5",
+      Aircraft: "#ea580c",
+      OpsNote: "#e11d48",
+      Entity: "#64748b",
+    };
+
+    const PROCESSING_STAGES = [
+      "Reading Ontology & KPI Rules...",
+      "Retrieving Semantic Data...",
+      "Traversing Relevant KG...",
+      "Generating SQL Query...",
+      "Synthesizing Answer...",
+    ];
+
+    const MODEL_LABELS = {
+      "openai:gpt-4.1-mini": "OpenAI gpt-4.1-mini (Fast API)",
+      "openai:gpt-4o-mini": "OpenAI gpt-4o-mini (Fast API)",
+      "gemma4:e4b": "Ollama gemma4:e4b (Local)",
+      "gemma4:e2b": "Ollama gemma4:e2b (Local)",
+    };
+
+    let activeView = "ontology"; // 'ontology' | 'kg' | 'data'
+    let activeTableName = null;
+    let currentTablesMap = {};
+    let graphData = { ontology: { nodes: [], links: [] }, kg: { nodes: [], links: [] } };
+    let hiddenTypes = new Set();
+
+    let focusNodeIds = new Set();
+    let highlightedSet = new Set();
+    let lastAskData = null;
+    let graphInstance = null;
+    let shouldAutoFit = true;
+    let processingTimer = null;
+
+    const el = (id) => document.getElementById(id);
+
+    function getLinkEndpoints(l) {
+      const s = typeof l.source === "object" ? l.source.id : l.source;
+      const t = typeof l.target === "object" ? l.target.id : l.target;
+      return [s, t];
+    }
+
+    function computeHighlightSet(seedIds, viewName, includeNeighbors) {
+      const raw = graphData[viewName] || { nodes: [], links: [] };
+      const nodeMap = new Set(raw.nodes.map((n) => n.id));
+      const validSeeds = new Set([...seedIds].filter((id) => nodeMap.has(id)));
+      const expanded = new Set(validSeeds);
+
+      if (includeNeighbors && validSeeds.size > 0) {
+        for (const l of raw.links) {
+          const [s, t] = getLinkEndpoints(l);
+          if (validSeeds.has(s)) expanded.add(t);
+          if (validSeeds.has(t)) expanded.add(s);
+        }
+      }
+      return { validSeeds, expanded };
+    }
+
+    function refreshGraphAppearance() {
+      if (!graphInstance) return;
+      graphInstance
+        .nodeThreeObject(graphInstance.nodeThreeObject())
+        .linkColor(graphInstance.linkColor())
+        .linkWidth(graphInstance.linkWidth());
+    }
+
+    function applyHighlight(seedIds, targetView, includeNeighbors = false) {
+      const viewChanged = Boolean(targetView && activeView !== targetView);
+      if (viewChanged) {
+        activeView = targetView;
+        hiddenTypes.clear();
+        el("tabOntology").setAttribute("aria-selected", String(targetView === "ontology"));
+        el("tabKG").setAttribute("aria-selected", String(targetView === "kg"));
+        el("tabData").setAttribute("aria-selected", String(targetView === "data"));
+        el("deckToolbar").style.display = targetView === "data" ? "none" : "flex";
+        el("graphStage").style.display = targetView === "data" ? "none" : "block";
+        el("dataSheetPane").style.display = targetView === "data" ? "flex" : "none";
+      }
+      if (el("sideDeck").classList.contains("collapsed")) {
+        el("sideDeck").classList.remove("collapsed");
+        setTimeout(resizeGraph, 220);
+      }
+
+      const { validSeeds, expanded } = computeHighlightSet(seedIds, activeView, includeNeighbors);
+      focusNodeIds = validSeeds;
+      highlightedSet = expanded;
+      el("resetHighlightBtn").style.display = highlightedSet.size > 0 ? "inline-flex" : "none";
+
+      if (viewChanged) {
+        shouldAutoFit = true;
+        renderActiveGraph();
+      } else {
+        refreshGraphAppearance();
+      }
+    }
+
+    function resetHighlight() {
+      focusNodeIds.clear();
+      highlightedSet.clear();
+      el("resetHighlightBtn").style.display = "none";
+      el("searchFeedback").className = "search-feedback";
+      el("searchFeedback").textContent = "";
+      document.querySelectorAll(".retrieved-item-btn.active").forEach((b) => b.classList.remove("active"));
+      refreshGraphAppearance();
+    }
+
+    function buildNodeObject(node) {
+      const hasHighlight = highlightedSet.size > 0;
+      const isFocus = focusNodeIds.has(node.id);
+      const isHighlighted = highlightedSet.has(node.id);
+      const isDimmed = hasHighlight && !isHighlighted;
+
+      const baseColor = NODE_COLORS[node.type] || "#64748b";
+      const sphereColor = isDimmed ? "#e2e8f0" : (isFocus ? "#2563eb" : baseColor);
+      const opacity = isDimmed ? 0.05 : 1.0;
+
+      let radius = 4.2;
+      if (isDimmed) radius = 3.0;
+      else if (isFocus) radius = 6.5;
+      else if (isHighlighted) radius = 5.4;
+      else if (node.type === "Table" || node.type === "Airline" || node.type === "Airport") radius = 5.5;
+      else if (node.type === "Rule" || node.type === "Aircraft") radius = 4.6;
+
+      if (typeof THREE === "undefined") return null;
+
+      const group = new THREE.Group();
+      const geometry = new THREE.SphereGeometry(radius, 16, 16);
+      const material = new THREE.MeshLambertMaterial({
+        color: sphereColor,
+        transparent: true,
+        opacity,
+        depthWrite: !isDimmed,
+      });
+      const sphere = new THREE.Mesh(geometry, material);
+      group.add(sphere);
+
+      if (typeof SpriteText !== "undefined") {
+        const label = new SpriteText(String(node.label || node.id));
+        if (isDimmed) {
+          label.visible = false;
+          if (label.material) {
+            label.material.transparent = true;
+            label.material.opacity = 0.02;
+            label.material.depthWrite = false;
+          }
+        } else {
+          label.visible = true;
+          label.color = "#0f172a";
+          label.fontWeight = (isFocus || isHighlighted) ? "700" : "500";
+          label.backgroundColor = isFocus
+            ? "rgba(219, 234, 254, 0.96)"
+            : "rgba(248, 250, 252, 0.92)";
+          label.borderColor = isFocus ? "#2563eb" : "#cbd5e1";
+          label.borderWidth = isFocus ? 0.65 : 0.35;
+          label.borderRadius = 3;
+          label.padding = 1.4;
+          label.textHeight = isFocus ? 4.4 : 3.3;
+          if (label.material) {
+            label.material.transparent = true;
+            label.material.opacity = 1.0;
+            label.material.depthWrite = false;
+          }
+        }
+        label.position.set(0, radius + 4.5, 0);
+        group.add(label);
+      }
+
+      return group;
+    }
+
+    function init3DGraph() {
+      const container = el("graph3d");
+      const stage = container.parentElement;
+      graphInstance = ForceGraph3D()(container)
+        .backgroundColor("#f8fafc")
+        .nodeLabel((n) => `${n.label || n.id} [${n.type}]`)
+        .nodeThreeObjectExtend(false)
+        .nodeThreeObject((n) => buildNodeObject(n))
+        .linkLabel((l) => l.rel || "")
+        .linkColor((l) => {
+          const [s, t] = getLinkEndpoints(l);
+          const hasHighlight = highlightedSet.size > 0;
+          if (hasHighlight) {
+            if (highlightedSet.has(s) && highlightedSet.has(t)) {
+              if (l.rel === "PREV_FLIGHT") return "#e11d48";
+              if (l.rel === "GOVERNS") return "#f59e0b";
+              return "#2563eb";
+            }
+            return "rgba(148, 163, 184, 0.04)";
+          }
+          if (l.rel === "PREV_FLIGHT") return "#e11d48";
+          if (l.rel === "GOVERNS") return "#d97706";
+          if (l.rel === "HAS_NOTE") return "#f43f5e";
+          return "rgba(37, 99, 235, 0.38)";
+        })
+        .linkWidth((l) => {
+          const [s, t] = getLinkEndpoints(l);
+          if (highlightedSet.size > 0) {
+            return (highlightedSet.has(s) && highlightedSet.has(t)) ? 2.6 : 0.25;
+          }
+          return 1.1;
+        })
+        .linkDirectionalArrowLength(3.5)
+        .linkDirectionalArrowRelPos(1)
+        .onEngineStop(() => {
+          if (shouldAutoFit && graphInstance) {
+            shouldAutoFit = false;
+            if (graphInstance.controls && graphInstance.controls().target) {
+              graphInstance.controls().target.set(0, 0, 0);
+            }
+            graphInstance.zoomToFit(450, 50);
+          }
+        })
+        .onNodeClick((node) => {
+          shouldAutoFit = false;
+          showInspector(node);
+          focusCameraOnNode(node);
+        });
+
+      if (typeof ResizeObserver !== "undefined") {
+        const ro = new ResizeObserver((entries) => {
+          for (const entry of entries) {
+            const { width, height } = entry.contentRect;
+            if (width > 0 && height > 0 && graphInstance) {
+              graphInstance.width(width).height(height);
+            }
+          }
+        });
+        ro.observe(stage);
+      }
+      resizeGraph();
+      window.addEventListener("resize", resizeGraph);
+    }
+
+    function resizeGraph() {
+      if (!graphInstance) return;
+      const stage = el("graph3d").parentElement;
+      const rect = stage.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        graphInstance.width(rect.width).height(rect.height);
+      }
+    }
+
+    function focusCameraOnNode(node) {
+      if (!graphInstance || !node) return;
+      const x = node.x || 0;
+      const y = node.y || 0;
+      const z = node.z || 0;
+      const dist = 120;
+      const mag = Math.hypot(x, y, z) || 1;
+      const distRatio = 1 + dist / mag;
+      graphInstance.cameraPosition(
+        { x: x * distRatio, y: y * distRatio, z: z * distRatio },
+        { x, y, z },
+        850
+      );
+    }
+
+    function renderFilterBar(nodes) {
+      const types = [...new Set(nodes.map((n) => n.type))];
+      const bar = el("filterBar");
+      bar.replaceChildren();
+      for (const t of types) {
+        const pill = document.createElement("button");
+        pill.type = "button";
+        pill.className = "filter-pill" + (hiddenTypes.has(t) ? " off" : "");
+        const sw = document.createElement("span");
+        sw.className = "swatch";
+        sw.style.background = NODE_COLORS[t] || "#64748b";
+        pill.appendChild(sw);
+        pill.appendChild(document.createTextNode(t));
+        pill.addEventListener("click", () => {
+          if (hiddenTypes.has(t)) hiddenTypes.delete(t);
+          else hiddenTypes.add(t);
+          shouldAutoFit = true;
+          renderActiveGraph();
+        });
+        bar.appendChild(pill);
+      }
+    }
+
+    function renderActiveGraph() {
+      if (!graphInstance || activeView === "data") return;
+      const raw = graphData[activeView] || { nodes: [], links: [] };
+      renderFilterBar(raw.nodes);
+
+      const visibleNodes = raw.nodes
+        .filter((n) => !hiddenTypes.has(n.type))
+        .map((n) => ({ ...n }));
+      const visibleIds = new Set(visibleNodes.map((n) => n.id));
+      const visibleLinks = raw.links
+        .filter((l) => {
+          const [s, t] = getLinkEndpoints(l);
+          return visibleIds.has(s) && visibleIds.has(t);
+        })
+        .map((l) => {
+          const [s, t] = getLinkEndpoints(l);
+          return { source: s, target: t, rel: l.rel };
+        });
+
+      graphInstance.graphData({ nodes: visibleNodes, links: visibleLinks });
+      if (shouldAutoFit) {
+        setTimeout(() => {
+          if (shouldAutoFit && graphInstance) {
+            graphInstance.zoomToFit(450, 50);
+          }
+        }, 200);
+      }
+    }
+
+    function showInspector(node) {
+      el("inspTitle").textContent = `${node.label || node.id} (${node.type})`;
+      const clean = {};
+      for (const [k, v] of Object.entries(node)) {
+        if (!["x", "y", "z", "vx", "vy", "vz", "index", "__threeObj"].includes(k)) {
+          clean[k] = v;
+        }
+      }
+      el("inspBody").textContent = JSON.stringify(clean, null, 2);
+      el("nodeInspector").style.display = "block";
+    }
+
+    function switchTab(view) {
+      activeView = view;
+      hiddenTypes.clear();
+      focusNodeIds.clear();
+      highlightedSet.clear();
+      el("resetHighlightBtn").style.display = "none";
+      el("searchFeedback").className = "search-feedback";
+      el("searchFeedback").textContent = "";
+      el("tabOntology").setAttribute("aria-selected", String(view === "ontology"));
+      el("tabKG").setAttribute("aria-selected", String(view === "kg"));
+      el("tabData").setAttribute("aria-selected", String(view === "data"));
+      el("nodeInspector").style.display = "none";
+
+      const isData = view === "data";
+      el("deckToolbar").style.display = isData ? "none" : "flex";
+      el("graphStage").style.display = isData ? "none" : "block";
+      el("dataSheetPane").style.display = isData ? "flex" : "none";
+      el("resetCamBtn").style.display = isData ? "none" : "inline-flex";
+
+      if (isData) {
+        const tableNames = Object.keys(currentTablesMap || {});
+        if (tableNames.length > 0) {
+          const target = (activeTableName && currentTablesMap[activeTableName] !== undefined)
+            ? activeTableName
+            : tableNames[0];
+          loadDataSheet(target);
+        }
+      } else {
+        resizeGraph();
+        shouldAutoFit = true;
+        renderActiveGraph();
+      }
+    }
+
+    function renderSheetSelector(tables) {
+      const bar = el("sheetSelectorBar");
+      bar.replaceChildren();
+      const names = Object.keys(tables || {});
+      for (const name of names) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "sheet-pill" + (name === activeTableName ? " active" : "");
+        btn.textContent = `${name} (${tables[name]})`;
+        btn.addEventListener("click", () => loadDataSheet(name));
+        bar.appendChild(btn);
+      }
+    }
+
+    async function loadDataSheet(tableName) {
+      if (!tableName) return;
+      activeTableName = tableName;
+      renderSheetSelector(currentTablesMap);
+      el("sheetRowBadge").textContent = "Loading...";
+      const grid = el("dataSheetGrid");
+      try {
+        const res = await fetch(`/api/table/${encodeURIComponent(tableName)}?limit=200`);
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Failed to load table");
+
+        el("sheetRowBadge").textContent = `Showing ${data.rows.length} of ${data.total_rows} rows`;
+        grid.replaceChildren();
+
+        const table = document.createElement("table");
+        table.className = "excel-table";
+        const thead = document.createElement("thead");
+        const headRow = document.createElement("tr");
+        const thNum = document.createElement("th");
+        thNum.scope = "col";
+        thNum.className = "excel-rownum";
+        thNum.textContent = "#";
+        headRow.appendChild(thNum);
+
+        for (const col of data.columns || []) {
+          const th = document.createElement("th");
+          th.scope = "col";
+          th.textContent = col;
+          headRow.appendChild(th);
+        }
+        thead.appendChild(headRow);
+        table.appendChild(thead);
+
+        const tbody = document.createElement("tbody");
+        (data.rows || []).forEach((r, idx) => {
+          const tr = document.createElement("tr");
+          const tdNum = document.createElement("td");
+          tdNum.className = "excel-rownum";
+          tdNum.textContent = String(idx + 1);
+          tr.appendChild(tdNum);
+          for (const cell of r) {
+            const td = document.createElement("td");
+            td.textContent = cell === null || cell === undefined ? "" : String(cell);
+            tr.appendChild(td);
+          }
+          tbody.appendChild(tr);
+        });
+        table.appendChild(tbody);
+        grid.appendChild(table);
+      } catch (err) {
+        el("sheetRowBadge").textContent = "Error";
+        grid.replaceChildren();
+        const errDiv = document.createElement("div");
+        errDiv.style.padding = "16px";
+        errDiv.style.color = "var(--danger)";
+        errDiv.textContent = `Failed to load sheet '${tableName}': ${err.message}`;
+        grid.appendChild(errDiv);
+      }
+    }
+
+    function applyState(state) {
+      el("statFile").textContent = state.file_name;
+
+      const models = (state.available_models && state.available_models.length > 0)
+        ? state.available_models
+        : ["openai:gpt-4.1-mini", "openai:gpt-4o-mini", "gemma4:e4b", "gemma4:e2b"];
+      const sel = el("modelSelect");
+      sel.replaceChildren();
+      for (const m of models) {
+        const opt = document.createElement("option");
+        opt.value = m;
+        opt.textContent = MODEL_LABELS[m] || m;
+        sel.appendChild(opt);
+      }
+      if (state.llm_model && models.includes(state.llm_model)) {
+        sel.value = state.llm_model;
+      }
+
+      el("statKG").textContent = `${state.kg_nodes} nodes · ${state.kg_edges} edges`;
+
+      currentTablesMap = state.tables || {};
+      const tableParts = Object.entries(currentTablesMap).map(([k, v]) => `${k} (${v})`);
+      el("tableSummary").textContent = tableParts.join(" · ");
+      renderSheetSelector(currentTablesMap);
+      if (activeView === "data") {
+        const names = Object.keys(currentTablesMap);
+        if (names.length > 0) {
+          const target = (activeTableName && currentTablesMap[activeTableName] !== undefined)
+            ? activeTableName
+            : names[0];
+          loadDataSheet(target);
+        }
+      }
+
+      const chips = el("demoChips");
+      chips.replaceChildren();
+      for (const item of state.sample_questions || []) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "chip";
+        btn.textContent = `${item.q_id}: ${item.question}`;
+        btn.title = item.trap || "";
+        // Populate input ONLY — do NOT auto-submit
+        btn.addEventListener("click", () => {
+          el("questionInput").value = item.question;
+          el("questionInput").focus();
+        });
+        chips.appendChild(btn);
+      }
+    }
+
+    async function loadAllData() {
+      const [stateRes, ontRes, kgRes] = await Promise.all([
+        fetch("/api/state"),
+        fetch("/api/graph/ontology"),
+        fetch("/api/graph/kg"),
+      ]);
+      const state = await stateRes.json();
+      graphData.ontology = await ontRes.json();
+      graphData.kg = await kgRes.json();
+      applyState(state);
+      shouldAutoFit = true;
+      renderActiveGraph();
+    }
+
+    function buildSemanticTable(columns, rows) {
+      const wrap = document.createElement("div");
+      wrap.className = "table-wrap";
+      const table = document.createElement("table");
+      const thead = document.createElement("thead");
+      const headRow = document.createElement("tr");
+      for (const col of columns) {
+        const th = document.createElement("th");
+        th.scope = "col";
+        th.textContent = col;
+        headRow.appendChild(th);
+      }
+      thead.appendChild(headRow);
+      table.appendChild(thead);
+
+      const tbody = document.createElement("tbody");
+      for (const r of rows) {
+        const tr = document.createElement("tr");
+        for (const cell of r) {
+          const td = document.createElement("td");
+          td.textContent = cell === null ? "NULL" : String(cell);
+          tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+      }
+      table.appendChild(tbody);
+      wrap.appendChild(table);
+      return wrap;
+    }
+
+    function renderRetrievedSection(title, items, targetView, allLabel, overrideAllIds = null) {
+      if (!items || items.length === 0) return null;
+      const box = document.createElement("div");
+      box.className = "sub-section";
+
+      const header = document.createElement("div");
+      header.className = "sub-header";
+
+      const titleEl = document.createElement("span");
+      titleEl.className = "sub-title";
+      titleEl.textContent = `${title} (${items.length})`;
+      header.appendChild(titleEl);
+
+      const actions = document.createElement("div");
+      actions.className = "sub-actions";
+
+      const itemIds = items
+        .map((it) => (typeof it === "object" && it !== null ? it.id : null))
+        .filter(Boolean);
+      const allIds = (overrideAllIds && overrideAllIds.length > 0) ? overrideAllIds : itemIds;
+
+      if (allIds.length > 0) {
+        const hiAllBtn = document.createElement("button");
+        hiAllBtn.type = "button";
+        hiAllBtn.className = "btn btn-xs btn-deck";
+        hiAllBtn.textContent = allLabel || "Highlight All Valid";
+        hiAllBtn.addEventListener("click", () => {
+          document.querySelectorAll(".retrieved-item-btn.active").forEach((b) => b.classList.remove("active"));
+          applyHighlight(allIds, targetView, false);
+        });
+        actions.appendChild(hiAllBtn);
+
+        const resetBtn = document.createElement("button");
+        resetBtn.type = "button";
+        resetBtn.className = "btn btn-xs";
+        resetBtn.textContent = "Reset Highlight";
+        resetBtn.addEventListener("click", resetHighlight);
+        actions.appendChild(resetBtn);
+      }
+
+      header.appendChild(actions);
+      box.appendChild(header);
+
+      const list = document.createElement("ul");
+      list.className = "clickable-list";
+
+      for (const item of items) {
+        const li = document.createElement("li");
+        if (typeof item === "object" && item !== null) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "retrieved-item-btn";
+
+          const meta = document.createElement("div");
+          meta.className = "item-meta";
+          const tag = document.createElement("span");
+          tag.className = "item-tag";
+          tag.textContent = item.kind || (item.ref_id ? `REF: ${item.ref_id}` : "NODE");
+          meta.appendChild(tag);
+          meta.appendChild(document.createTextNode(item.label || item.id || ""));
+          btn.appendChild(meta);
+
+          const content = document.createElement("div");
+          content.className = "item-content";
+          content.textContent = item.content || "";
+          btn.appendChild(content);
+
+          btn.addEventListener("click", () => {
+            document.querySelectorAll(".retrieved-item-btn.active").forEach((b) => b.classList.remove("active"));
+            btn.classList.add("active");
+            const ids = [item.id, item.ref_id].filter(Boolean);
+            applyHighlight(ids, targetView, false);
+          });
+          li.appendChild(btn);
+        } else {
+          const span = document.createElement("div");
+          span.className = "item-content";
+          span.textContent = String(item);
+          li.appendChild(span);
+        }
+        list.appendChild(li);
+      }
+
+      box.appendChild(list);
+      return box;
+    }
+
+    function renderAnswer(data) {
+      lastAskData = data;
+      el("answerCard").style.display = "block";
+      const badge = el("modeBadge");
+      badge.textContent = data.mode === "sql" ? "SQL + ONTOLOGY" : "KNOWLEDGE GRAPH";
+      badge.className = "badge " + (data.mode === "sql" ? "badge-sql" : "badge-kg");
+
+      const body = el("answerBody");
+      body.replaceChildren();
+
+      if (data.error) {
+        const err = document.createElement("div");
+        err.className = "error-box";
+        err.textContent = `Execution Error: ${data.error}`;
+        body.appendChild(err);
+      } else {
+        const execText = data.final_answer || data.answer || (
+          data.rows && data.rows.length === 0
+            ? "Query returned 0 matching rows."
+            : "Completed."
+        );
+        const execBox = document.createElement("div");
+        execBox.className = "exec-answer-box";
+        execBox.textContent = execText;
+        body.appendChild(execBox);
+
+        if (data.mode === "sql" && data.rows && data.rows.length > 1 && data.columns) {
+          body.appendChild(buildSemanticTable(data.columns, data.rows));
+        }
+      }
+
+      // Collapsible Dropdown for Agentic Execution & SQL Details
+      const trace = el("traceArea");
+      trace.replaceChildren();
+
+      const details = document.createElement("details");
+      details.className = "agentic-details";
+      const summary = document.createElement("summary");
+      summary.textContent = "Agentic Execution & SQL Details";
+      details.appendChild(summary);
+
+      const detailsBody = document.createElement("div");
+      detailsBody.className = "details-body";
+
+      // Prominent 3D Graph Jump Buttons inside Dropdown
+      const ontIds = (data.retrieved_ontology || [])
+        .map((it) => (typeof it === "object" && it !== null ? it.id : null))
+        .filter(Boolean);
+      const relevantOntIds = (data.relevant_ontology_ids && data.relevant_ontology_ids.length > 0)
+        ? data.relevant_ontology_ids
+        : ontIds.slice(0, 2);
+      const noteIds = (data.retrieved_notes || [])
+        .flatMap((it) => (typeof it === "object" && it !== null ? [it.id, it.ref_id] : []))
+        .filter(Boolean);
+      const kgIds = [...new Set([...(data.highlighted_nodes || []), ...noteIds])];
+
+      if (relevantOntIds.length > 0 || kgIds.length > 0) {
+        const jumpBar = document.createElement("div");
+        jumpBar.className = "graph-jump-bar";
+        const jLabel = document.createElement("span");
+        jLabel.className = "graph-jump-label";
+        jLabel.textContent = "Inspect Retrieved Subgraph in 3D:";
+        jumpBar.appendChild(jLabel);
+
+        if (relevantOntIds.length > 0) {
+          const btnOnt = document.createElement("button");
+          btnOnt.type = "button";
+          btnOnt.className = "btn btn-sm btn-deck";
+          btnOnt.textContent = "View Relevant Ontology";
+          btnOnt.addEventListener("click", () => {
+            document.querySelectorAll(".retrieved-item-btn.active").forEach((b) => b.classList.remove("active"));
+            applyHighlight(relevantOntIds, "ontology", false);
+          });
+          jumpBar.appendChild(btnOnt);
+        }
+
+        if (kgIds.length > 0) {
+          const btnKg = document.createElement("button");
+          btnKg.type = "button";
+          btnKg.className = "btn btn-sm btn-indigo";
+          btnKg.textContent = "View Relevant KG";
+          btnKg.addEventListener("click", () => {
+            document.querySelectorAll(".retrieved-item-btn.active").forEach((b) => b.classList.remove("active"));
+            applyHighlight(kgIds, "kg", false);
+          });
+          jumpBar.appendChild(btnKg);
+        }
+
+        const btnReset = document.createElement("button");
+        btnReset.type = "button";
+        btnReset.className = "btn btn-sm";
+        btnReset.textContent = "Reset Highlight";
+        btnReset.addEventListener("click", resetHighlight);
+        jumpBar.appendChild(btnReset);
+
+        detailsBody.appendChild(jumpBar);
+      }
+
+      // Agentic Steps
+      if (data.agent_steps && data.agent_steps.length > 0) {
+        const stepBox = document.createElement("div");
+        stepBox.className = "sub-section";
+        const h = document.createElement("div");
+        h.className = "sub-header";
+        const t = document.createElement("span");
+        t.className = "sub-title";
+        t.textContent = `Agentic Execution Steps (${data.agent_steps.length})`;
+        h.appendChild(t);
+        stepBox.appendChild(h);
+
+        const ol = document.createElement("ol");
+        ol.className = "steps-list";
+        data.agent_steps.forEach((st, idx) => {
+          const li = document.createElement("li");
+          li.className = "step-item";
+          const num = document.createElement("span");
+          num.className = "step-num";
+          num.textContent = String(idx + 1);
+          li.appendChild(num);
+
+          const textWrap = document.createElement("div");
+          const nameSpan = document.createElement("span");
+          nameSpan.className = "step-name";
+          nameSpan.textContent = st.step || `Step ${idx + 1}`;
+          textWrap.appendChild(nameSpan);
+
+          const detSpan = document.createElement("span");
+          detSpan.className = "step-detail";
+          detSpan.textContent = st.detail || "";
+          textWrap.appendChild(detSpan);
+
+          li.appendChild(textWrap);
+          ol.appendChild(li);
+        });
+        stepBox.appendChild(ol);
+        detailsBody.appendChild(stepBox);
+      }
+
+      // SQL Query
+      if (data.sql) {
+        const sqlBox = document.createElement("div");
+        sqlBox.className = "sub-section";
+        const h = document.createElement("div");
+        h.className = "sub-header";
+        const t = document.createElement("span");
+        t.className = "sub-title";
+        t.textContent = "Generated SQL Query";
+        h.appendChild(t);
+        sqlBox.appendChild(h);
+
+        const pre = document.createElement("pre");
+        pre.className = "sql-box";
+        pre.textContent = data.sql;
+        sqlBox.appendChild(pre);
+        detailsBody.appendChild(sqlBox);
+      }
+
+      // Raw Table
+      if (data.mode === "sql" && data.columns && data.columns.length > 0) {
+        const tblBox = document.createElement("div");
+        tblBox.className = "sub-section";
+        const h = document.createElement("div");
+        h.className = "sub-header";
+        const t = document.createElement("span");
+        t.className = "sub-title";
+        t.textContent = `Raw Table (${(data.rows || []).length} rows)`;
+        h.appendChild(t);
+        tblBox.appendChild(h);
+        if (data.rows && data.rows.length > 0) {
+          tblBox.appendChild(buildSemanticTable(data.columns, data.rows));
+        } else {
+          const empty = document.createElement("div");
+          empty.style.color = "var(--muted)";
+          empty.style.fontSize = "12px";
+          empty.textContent = "0 rows returned.";
+          tblBox.appendChild(empty);
+        }
+        detailsBody.appendChild(tblBox);
+      }
+
+      // Retrieved Ontology & KPI Rules
+      const ontSec = renderRetrievedSection(
+        "Retrieved Ontology & KPI Rules",
+        data.retrieved_ontology,
+        "ontology",
+        "Highlight All Valid",
+        relevantOntIds
+      );
+      if (ontSec) detailsBody.appendChild(ontSec);
+
+      // Retrieved Ops Notes
+      const noteSec = renderRetrievedSection(
+        "Retrieved Ops Notes",
+        data.retrieved_notes,
+        "kg",
+        "Highlight Notes in KG"
+      );
+      if (noteSec) detailsBody.appendChild(noteSec);
+
+      // KG Subgraph Facts
+      if (data.kg_facts && data.kg_facts.length > 0) {
+        const kgBox = document.createElement("div");
+        kgBox.className = "sub-section";
+        const h = document.createElement("div");
+        h.className = "sub-header";
+        const t = document.createElement("span");
+        t.className = "sub-title";
+        t.textContent = `KG Subgraph Facts (${data.kg_facts.length})`;
+        h.appendChild(t);
+        kgBox.appendChild(h);
+
+        const ul = document.createElement("ul");
+        ul.className = "facts-list";
+        for (const f of data.kg_facts) {
+          const li = document.createElement("li");
+          li.textContent = f;
+          ul.appendChild(li);
+        }
+        kgBox.appendChild(ul);
+        detailsBody.appendChild(kgBox);
+      }
+
+      details.appendChild(detailsBody);
+      trace.appendChild(details);
+
+      focusNodeIds.clear();
+      highlightedSet.clear();
+      el("resetHighlightBtn").style.display = "none";
+      if (kgIds.length > 0 && activeView === "kg") {
+        applyHighlight(kgIds, "kg", false);
+      } else if (activeView !== "data") {
+        refreshGraphAppearance();
+      }
+    }
+
+    function startProcessingAnimation(selectedModel) {
+      el("answerCard").style.display = "none";
+      el("processingCard").classList.add("visible");
+      el("processingModelSub").textContent = `Model: ${selectedModel} · Ontology + SQL + KG`;
+      let idx = 0;
+      el("processingStageText").textContent = PROCESSING_STAGES[0];
+      clearInterval(processingTimer);
+      processingTimer = setInterval(() => {
+        idx = (idx + 1) % PROCESSING_STAGES.length;
+        el("processingStageText").textContent = PROCESSING_STAGES[idx];
+      }, 1350);
+    }
+
+    function stopProcessingAnimation() {
+      clearInterval(processingTimer);
+      processingTimer = null;
+      el("processingCard").classList.remove("visible");
+    }
+
+    function performNodeSearch() {
+      if (!graphInstance) return;
+      const term = el("nodeSearch").value.trim();
+      const fb = el("searchFeedback");
+      if (!term) {
+        fb.className = "search-feedback";
+        fb.textContent = "";
+        return;
+      }
+      const q = term.toLowerCase();
+      const nodes = graphInstance.graphData().nodes;
+      const searchFields = ["id", "label", "flight_no", "name", "city", "model", "text"];
+
+      const match = nodes.find((n) => {
+        if (n.id && n.id.toLowerCase() === q) return true;
+        for (const f of searchFields) {
+          if (n[f] && String(n[f]).toLowerCase().includes(q)) return true;
+        }
+        return false;
+      });
+
+      if (!match) {
+        fb.className = "search-feedback visible err";
+        fb.textContent = `Node '${term}' not found in current graph`;
+        return;
+      }
+
+      fb.className = "search-feedback visible ok";
+      fb.textContent = `Focused: ${match.label || match.id}`;
+      showInspector(match);
+      applyHighlight([match.id], activeView, false);
+    }
+
+    function renderIngestionReport(report) {
+      const area = el("ingestionReportArea");
+      area.replaceChildren();
+      if (!report) {
+        area.style.display = "none";
+        return;
+      }
+      area.style.display = "flex";
+
+      // Storage Backend + Schema Summary
+      const schemaSec = document.createElement("div");
+      schemaSec.className = "sub-section";
+      const sh = document.createElement("div");
+      sh.className = "sub-header";
+      const st = document.createElement("span");
+      st.className = "sub-title";
+      st.textContent = "Stage 1: Schema Profiler & Storage";
+      sh.appendChild(st);
+      const sb = document.createElement("span");
+      sb.className = "item-tag";
+      sb.textContent = report.storage_backend || "SQLite";
+      sh.appendChild(sb);
+      schemaSec.appendChild(sh);
+
+      if (report.schema_summary && report.schema_summary.length > 0) {
+        const rows = report.schema_summary.map((tbl) => [
+          tbl.table,
+          String(tbl.rows),
+          (tbl.columns || []).map((c) => `${c.name} (${c.pg_type || c.dtype})`).join(", "),
+        ]);
+        schemaSec.appendChild(buildSemanticTable(["Table", "Rows", "Profiled Columns (PostgreSQL Types)"], rows));
+      }
+      area.appendChild(schemaSec);
+
+      // Parallel Sub-Agents Grid
+      const grid = document.createElement("div");
+      grid.className = "report-grid";
+
+      if (report.subagent_ontology) {
+        const c1 = document.createElement("div");
+        c1.className = "agent-card";
+        const h1 = document.createElement("h4");
+        h1.textContent = "Sub-Agent A: Ontology Builder (gemma4:e2b)";
+        const p1 = document.createElement("p");
+        const o = report.subagent_ontology;
+        p1.textContent = `Duration: ${o.duration_ms ?? "-"} ms · Tables: ${o.tables_count ?? "-"} · Rules: ${o.rules_count ?? "-"}\n${o.summary || ""}`;
+        c1.appendChild(h1);
+        c1.appendChild(p1);
+        grid.appendChild(c1);
+      }
+
+      if (report.subagent_kg) {
+        const c2 = document.createElement("div");
+        c2.className = "agent-card";
+        const h2 = document.createElement("h4");
+        h2.textContent = "Sub-Agent B: KG Builder (gemma4:e2b)";
+        const p2 = document.createElement("p");
+        const k = report.subagent_kg;
+        const rels = Array.isArray(k.inferred_relations) ? k.inferred_relations.join(", ") : (k.inferred_relations || "");
+        p2.textContent = `Duration: ${k.duration_ms ?? "-"} ms · Nodes: ${k.nodes ?? "-"} · Edges: ${k.edges ?? "-"}\nRelations: ${rels}`;
+        c2.appendChild(h2);
+        c2.appendChild(p2);
+        grid.appendChild(c2);
+      }
+      area.appendChild(grid);
+
+      // PostgreSQL DDL Preview
+      if (report.postgres_ddl) {
+        const ddlSec = document.createElement("div");
+        ddlSec.className = "sub-section";
+        const dh = document.createElement("div");
+        dh.className = "sub-header";
+        const dt = document.createElement("span");
+        dt.className = "sub-title";
+        dt.textContent = "Generated PostgreSQL DDL";
+        dh.appendChild(dt);
+        ddlSec.appendChild(dh);
+
+        const pre = document.createElement("pre");
+        pre.className = "ddl-pre";
+        pre.textContent = report.postgres_ddl;
+        ddlSec.appendChild(pre);
+        area.appendChild(ddlSec);
+      }
+    }
+
+    // Event Wiring
+    el("modelSelect").addEventListener("change", async (e) => {
+      const model = e.target.value;
+      el("askStatus").textContent = `Switching model to ${model}...`;
+      try {
+        const res = await fetch("/api/model", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model }),
+        });
+        if (res.ok) {
+          el("askStatus").textContent = `Model: ${model}`;
+          setTimeout(() => { el("askStatus").textContent = ""; }, 2000);
+        } else {
+          el("askStatus").textContent = "";
+        }
+      } catch (_) {
+        el("askStatus").textContent = "";
+      }
+    });
+
+    el("askForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const q = el("questionInput").value.trim();
+      if (!q) return;
+      el("askBtn").disabled = true;
+      const selectedModel = el("modelSelect").value;
+      el("askStatus").textContent = `Running (${selectedModel})...`;
+      startProcessingAnimation(selectedModel);
+      try {
+        const res = await fetch("/api/ask", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ question: q, model: selectedModel }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Request failed");
+        stopProcessingAnimation();
+        renderAnswer(data);
+        el("askStatus").textContent = "";
+      } catch (err) {
+        stopProcessingAnimation();
+        el("askStatus").textContent = `Error: ${err.message}`;
+      } finally {
+        el("askBtn").disabled = false;
+      }
+    });
+
+    // Modal controls
+    const uploadModal = el("uploadModal");
+    el("openUploadModalBtn").addEventListener("click", () => {
+      uploadModal.showModal();
+    });
+    el("closeUploadModalBtn").addEventListener("click", () => {
+      uploadModal.close();
+    });
+    uploadModal.addEventListener("click", (e) => {
+      if (e.target === uploadModal) uploadModal.close();
+    });
+
+    el("excelFileInput").addEventListener("change", async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      el("fileLabelText").textContent = `Selected: ${file.name}`;
+      el("uploadStatus").className = "upload-status";
+      el("uploadStatus").textContent = `Uploading ${file.name}...`;
+      const formData = new FormData();
+      formData.append("file", file);
+      try {
+        const res = await fetch("/api/upload", { method: "POST", body: formData });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Upload failed");
+        el("uploadStatus").textContent = data.message;
+      } catch (err) {
+        el("uploadStatus").className = "upload-status err";
+        el("uploadStatus").textContent = `Upload error: ${err.message}`;
+      }
+    });
+
+    el("updateBtn").addEventListener("click", async () => {
+      el("updateBtn").disabled = true;
+      el("uploadStatus").className = "upload-status";
+      el("uploadStatus").textContent = "Running gemma4:e2b Schema Profiler + Parallel Ontology & KG Sub-Agents...";
+      try {
+        const res = await fetch("/api/update", { method: "POST" });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Update failed");
+        focusNodeIds.clear();
+        highlightedSet.clear();
+        el("resetHighlightBtn").style.display = "none";
+        graphData.ontology = data.ontology;
+        graphData.kg = data.kg;
+        applyState(data.state);
+        shouldAutoFit = true;
+        renderActiveGraph();
+        renderIngestionReport(data.ingestion_report);
+        el("uploadStatus").textContent = `Updated freshly from ${data.state.file_name} (${data.state.kg_nodes} KG nodes, ${data.state.kg_edges} edges).`;
+      } catch (err) {
+        el("uploadStatus").className = "upload-status err";
+        el("uploadStatus").textContent = `Update error: ${err.message}`;
+      } finally {
+        el("updateBtn").disabled = false;
+      }
+    });
+
+    el("tabOntology").addEventListener("click", () => switchTab("ontology"));
+    el("tabKG").addEventListener("click", () => switchTab("kg"));
+    el("tabData").addEventListener("click", () => switchTab("data"));
+    el("resetHighlightBtn").addEventListener("click", resetHighlight);
+    el("toggleDeckBtn").addEventListener("click", () => {
+      el("sideDeck").classList.toggle("collapsed");
+      setTimeout(resizeGraph, 220);
+    });
+    el("expandDeckBtn").addEventListener("click", () => {
+      const expanded = el("sideDeck").classList.toggle("expanded");
+      el("expandDeckBtn").textContent = expanded ? "Dock" : "Expand";
+      setTimeout(resizeGraph, 60);
+    });
+    el("resetCamBtn").addEventListener("click", () => {
+      if (!graphInstance) return;
+      shouldAutoFit = true;
+      if (graphInstance.controls && graphInstance.controls().target) {
+        graphInstance.controls().target.set(0, 0, 0);
+      }
+      graphInstance.zoomToFit(450, 50);
+    });
+    el("closeInspBtn").addEventListener("click", () => {
+      el("nodeInspector").style.display = "none";
+    });
+    el("findNodeBtn").addEventListener("click", performNodeSearch);
+    el("nodeSearch").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        performNodeSearch();
+      }
+    });
+
+    init3DGraph();
+    loadAllData();
+  </script>
+</body>
+</html>
