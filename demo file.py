@@ -1,6 +1,7 @@
 import os
 import re
 import sys
+import math
 import json
 import time
 import sqlite3
@@ -340,12 +341,15 @@ def _infer_pg_type(dtype_str: str) -> str:
 
 
 def _json_safe_value(val):
-    if val is None or (isinstance(val, float) and np.isnan(val)):
+    if val is None or (isinstance(val, float) and not math.isfinite(val)):
         return None
     if pd.isna(val):
         return None
     if hasattr(val, "item"):
-        return val.item()
+        val = val.item()
+        if isinstance(val, float) and not math.isfinite(val):
+            return None
+        return val
     if hasattr(val, "isoformat"):
         return val.isoformat()
     return val
@@ -1967,7 +1971,8 @@ def ask(
         "- 'answer': concise direct answer if mode == 'kg', else null. "
         "When mode == 'kg' for a root-cause question, trace the full causal chain from the earliest upstream event/ops_note through each flight leg (with delay mins) to the final outcome.\n"
         "If a question asks how something distorts a metric, include both the active-only and all-flights metrics in the SQL.\n"
-        "Apply ALL date/time/category filters mentioned in the question using the exact format shown in the 3-row sample "
+        "Apply ALL date/time/category filters mentioned in the question using the exact format shown in the 3-row sample & `_column_profile`. "
+        "For organization/entity/category name filters where exact spelling is not shown in `top_values`, prefer `LOWER(col) LIKE '%keyword%'` over exact `=`/`IN (...)`. "
         "(e.g., if a date column sample is '2026-08-01T00:00:00', filter with LIKE '2026-08-01%'). "
         "Use '_column_profile' for each table (date min/max bounds for relative time queries like 'last week'/'latest', "
         "exact 'top_values' casing/codes for text filters, and numeric min/max). "

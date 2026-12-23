@@ -1,4 +1,5 @@
 import os
+import math
 import json
 import shutil
 import importlib.util
@@ -146,10 +147,23 @@ def _state_payload():
 
 
 def _serialize_df_rows(df: pd.DataFrame) -> list[list]:
-    return [
-        [None if pd.isna(v) else (v.item() if hasattr(v, "item") else v) for v in row]
-        for row in df.itertuples(index=False, name=None)
-    ]
+    rows = []
+    for row in df.itertuples(index=False, name=None):
+        clean_row = []
+        for v in row:
+            if v is None or pd.isna(v):
+                clean_row.append(None)
+                continue
+            if hasattr(v, "item"):
+                v = v.item()
+            if isinstance(v, float) and not math.isfinite(v):
+                clean_row.append(None)
+            elif hasattr(v, "isoformat"):
+                clean_row.append(v.isoformat())
+            else:
+                clean_row.append(v)
+        rows.append(clean_row)
+    return rows
 
 
 @app.get("/")
