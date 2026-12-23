@@ -217,6 +217,7 @@ def ask_question(req: AskRequest):
         "answer": res["answer"],
         "final_answer": res.get("final_answer", ""),
         "agent_steps": res.get("agent_steps", []),
+        "verification": res.get("verification"),
         "error": res.get("error"),
         "retrieved_ontology": res.get("retrieved_ontology", []),
         "relevant_ontology_ids": res.get("relevant_ontology_ids", []),
