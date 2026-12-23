@@ -1014,8 +1014,7 @@
           <select id="modelSelect" class="model-select" aria-label="Select LLM Model">
             <option value="openai:gpt-4.1-mini">OpenAI gpt-4.1-mini (Fast API)</option>
             <option value="openai:gpt-4o-mini">OpenAI gpt-4o-mini (Fast API)</option>
-            <option value="gemma4:e4b">Ollama gemma4:e4b (Local)</option>
-            <option value="gemma4:e2b">Ollama gemma4:e2b (Local)</option>
+            <option value="gemma:google/gemma-4-26B-A4B-it">Gemma 4 26B (Cloud vLLM)</option>
           </select>
         </label>
         <span class="pill">KG: <strong id="statKG">-</strong></span>
@@ -1075,6 +1074,7 @@
           <div class="card-title">
             <span>Executive Response</span>
             <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+              <span id="tokenBadge" class="pill" style="display:none; padding:2px 8px; font-size:11px; text-transform:none;"></span>
               <span id="verifyBadge" class="badge" style="display:none;"></span>
               <span id="modeBadge" class="badge"></span>
             </div>
@@ -1145,8 +1145,8 @@
         </div>
         <div class="upload-row">
           <label class="file-label">
-            <input id="excelFileInput" type="file" accept=".xlsx,.xls" />
-            <span id="fileLabelText">Choose a new .xlsx workbook to upload...</span>
+            <input id="excelFileInput" type="file" accept=".xlsx,.xls,.csv" multiple />
+            <span id="fileLabelText">Choose .xlsx workbook or .csv file(s) to upload...</span>
           </label>
           <button id="updateBtn" class="btn btn-primary" type="button">Update Ontology &amp; KG</button>
         </div>
@@ -1160,14 +1160,38 @@
   <script>
     const NODE_COLORS = {
       Table: "#2563eb",
+      Concept: "#0d9488",
       Rule: "#d97706",
       Flight: "#2563eb",
       Airline: "#059669",
       Airport: "#4f46e5",
       Aircraft: "#ea580c",
+      AircraftType: "#ea580c",
+      Stand: "#0891b2",
+      Runway: "#7c3aed",
+      Department: "#16a34a",
+      Category: "#db2777",
+      Status: "#ca8a04",
       OpsNote: "#e11d48",
       Entity: "#64748b",
     };
+
+    const DYNAMIC_PALETTE = [
+      "#0284c7", "#0d9488", "#7c3aed", "#db2777",
+      "#ea580c", "#16a34a", "#ca8a04", "#4f46e5",
+      "#e11d48", "#0891b2",
+    ];
+
+    function getNodeColor(type) {
+      if (!type) return "#64748b";
+      if (NODE_COLORS[type]) return NODE_COLORS[type];
+      let hash = 0;
+      for (let i = 0; i < type.length; i++) {
+        hash = ((hash << 5) - hash) + type.charCodeAt(i);
+        hash |= 0;
+      }
+      return DYNAMIC_PALETTE[Math.abs(hash) % DYNAMIC_PALETTE.length];
+    }
 
     const PROCESSING_STAGES = [
       "Reading Ontology & KPI Rules...",
@@ -1181,8 +1205,7 @@
     const MODEL_LABELS = {
       "openai:gpt-4.1-mini": "OpenAI gpt-4.1-mini (Fast API)",
       "openai:gpt-4o-mini": "OpenAI gpt-4o-mini (Fast API)",
-      "gemma4:e4b": "Ollama gemma4:e4b (Local)",
-      "gemma4:e2b": "Ollama gemma4:e2b (Local)",
+      "gemma:google/gemma-4-26B-A4B-it": "Gemma 4 26B (Cloud vLLM)",
     };
 
     let activeView = "ontology"; // 'ontology' | 'kg' | 'data'
@@ -1197,6 +1220,8 @@
     let graphInstance = null;
     let shouldAutoFit = true;
     let processingTimer = null;
+    let isUploading = false;
+    let uploadedForSelection = false;
 
     const el = (id) => document.getElementById(id);
 
@@ -1276,7 +1301,7 @@
       const isHighlighted = highlightedSet.has(node.id);
       const isDimmed = hasHighlight && !isHighlighted;
 
-      const baseColor = NODE_COLORS[node.type] || "#64748b";
+      const baseColor = getNodeColor(node.type);
       const sphereColor = isDimmed ? "#e2e8f0" : (isFocus ? "#2563eb" : baseColor);
       const opacity = isDimmed ? 0.05 : 1.0;
 
@@ -1285,7 +1310,8 @@
       else if (isFocus) radius = 6.5;
       else if (isHighlighted) radius = 5.4;
       else if (node.type === "Table" || node.type === "Airline" || node.type === "Airport") radius = 5.5;
-      else if (node.type === "Rule" || node.type === "Aircraft") radius = 4.6;
+      else if (node.type === "Concept") radius = 5.0;
+      else if (node.type === "Rule" || node.type === "Aircraft" || node.type === "AircraftType") radius = 4.6;
 
       if (typeof THREE === "undefined") return null;
 
@@ -1432,7 +1458,7 @@
         pill.className = "filter-pill" + (hiddenTypes.has(t) ? " off" : "");
         const sw = document.createElement("span");
         sw.className = "swatch";
-        sw.style.background = NODE_COLORS[t] || "#64748b";
+        sw.style.background = getNodeColor(t);
         pill.appendChild(sw);
         pill.appendChild(document.createTextNode(t));
         pill.addEventListener("click", () => {
@@ -1599,7 +1625,7 @@
 
       const models = (state.available_models && state.available_models.length > 0)
         ? state.available_models
-        : ["openai:gpt-4.1-mini", "openai:gpt-4o-mini", "gemma4:e4b", "gemma4:e2b"];
+        : ["openai:gpt-4.1-mini", "openai:gpt-4o-mini", "gemma:google/gemma-4-26B-A4B-it"];
       const sel = el("modelSelect");
       sel.replaceChildren();
       for (const m of models) {
@@ -1634,7 +1660,7 @@
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "chip";
-        btn.textContent = `${item.q_id}: ${item.question}`;
+        btn.textContent = item.q_id ? `${item.q_id}: ${item.question}` : item.question;
         btn.title = item.trap || "";
         // Populate input ONLY — do NOT auto-submit
         btn.addEventListener("click", () => {
@@ -1793,6 +1819,17 @@
         vBadge.style.display = "none";
       }
 
+      const tBadge = el("tokenBadge");
+      if (data.token_usage && data.token_usage.total) {
+        const tot = data.token_usage.total;
+        const inTok = Number(tot.input_tokens || 0).toLocaleString();
+        const outTok = Number(tot.output_tokens || 0).toLocaleString();
+        tBadge.textContent = `Tokens: ${inTok} in / ${outTok} out`;
+        tBadge.style.display = "inline-flex";
+      } else {
+        tBadge.style.display = "none";
+      }
+
       const body = el("answerBody");
       body.replaceChildren();
 
@@ -1939,6 +1976,62 @@
         }
         vSec.appendChild(grid);
         detailsBody.appendChild(vSec);
+      }
+
+      // Token Usage Breakdown
+      if (data.token_usage && typeof data.token_usage === "object") {
+        const stageLabels = [
+          ["ontology_selection", "Ontology Selection"],
+          ["column_selection", "Column Selection"],
+          ["sql_or_kg_generation", "SQL / KG Generation"],
+          ["answer_synthesis", "Answer Synthesis"],
+          ["verifier_swarm", "Verifier Swarm"],
+          ["total", "Total"],
+        ];
+        const tRows = [];
+        for (const [key, label] of stageLabels) {
+          const u = data.token_usage[key];
+          if (u && typeof u === "object") {
+            tRows.push([
+              label,
+              Number(u.input_tokens || 0).toLocaleString(),
+              Number(u.output_tokens || 0).toLocaleString(),
+              Number(u.total_tokens || 0).toLocaleString(),
+            ]);
+          }
+        }
+        if (tRows.length > 0) {
+          const tokSec = document.createElement("div");
+          tokSec.className = "sub-section";
+          const th = document.createElement("div");
+          th.className = "sub-header";
+          const tt = document.createElement("span");
+          tt.className = "sub-title";
+          tt.textContent = "Token Usage Breakdown";
+          th.appendChild(tt);
+          tokSec.appendChild(th);
+          tokSec.appendChild(buildSemanticTable(["Stage", "Input Tokens", "Output Tokens", "Total Tokens"], tRows));
+          detailsBody.appendChild(tokSec);
+        }
+      }
+
+      // 3-Row Sample Context (Progressive Disclosure)
+      const sampleCtx = data.sample_context || data.column_samples;
+      if (sampleCtx && typeof sampleCtx === "object" && Object.keys(sampleCtx).length > 0) {
+        const scSec = document.createElement("div");
+        scSec.className = "sub-section";
+        const sch = document.createElement("div");
+        sch.className = "sub-header";
+        const sct = document.createElement("span");
+        sct.className = "sub-title";
+        sct.textContent = "3-Row Sample Context (Selected Columns)";
+        sch.appendChild(sct);
+        scSec.appendChild(sch);
+        const pre = document.createElement("pre");
+        pre.className = "sql-box";
+        pre.textContent = JSON.stringify(sampleCtx, null, 2);
+        scSec.appendChild(pre);
+        detailsBody.appendChild(scSec);
       }
 
       // Agentic Steps
@@ -2172,9 +2265,10 @@
         const c1 = document.createElement("div");
         c1.className = "agent-card";
         const h1 = document.createElement("h4");
-        h1.textContent = "Sub-Agent A: Ontology Builder (gemma4:e2b)";
-        const p1 = document.createElement("p");
         const o = report.subagent_ontology;
+        const ontModel = o.model || (report.token_usage && report.token_usage.ontology_builder && report.token_usage.ontology_builder.model) || "LLM";
+        h1.textContent = `Sub-Agent A: Ontology Builder (${ontModel})`;
+        const p1 = document.createElement("p");
         p1.textContent = `Duration: ${o.duration_ms ?? "-"} ms · Tables: ${o.tables_count ?? "-"} · Rules: ${o.rules_count ?? "-"}\n${o.summary || ""}`;
         c1.appendChild(h1);
         c1.appendChild(p1);
@@ -2185,9 +2279,10 @@
         const c2 = document.createElement("div");
         c2.className = "agent-card";
         const h2 = document.createElement("h4");
-        h2.textContent = "Sub-Agent B: KG Builder (gemma4:e2b)";
-        const p2 = document.createElement("p");
         const k = report.subagent_kg;
+        const kgModel = k.model || (report.token_usage && report.token_usage.kg_builder && report.token_usage.kg_builder.model) || "LLM";
+        h2.textContent = `Sub-Agent B: KG Builder (${kgModel})`;
+        const p2 = document.createElement("p");
         const rels = Array.isArray(k.inferred_relations) ? k.inferred_relations.join(", ") : (k.inferred_relations || "");
         p2.textContent = `Duration: ${k.duration_ms ?? "-"} ms · Nodes: ${k.nodes ?? "-"} · Edges: ${k.edges ?? "-"}\nRelations: ${rels}`;
         c2.appendChild(h2);
@@ -2213,6 +2308,42 @@
         pre.textContent = report.postgres_ddl;
         ddlSec.appendChild(pre);
         area.appendChild(ddlSec);
+      }
+
+      // Ingestion Token Usage Breakdown
+      if (report.token_usage && typeof report.token_usage === "object") {
+        const ingStages = [
+          ["schema_profiler", "Schema Profiler"],
+          ["ontology_builder", "Ontology Builder"],
+          ["kg_builder", "KG Builder"],
+          ["total", "Total"],
+        ];
+        const tRows = [];
+        for (const [key, label] of ingStages) {
+          const u = report.token_usage[key];
+          if (u && typeof u === "object") {
+            tRows.push([
+              label,
+              u.model || "-",
+              Number(u.input_tokens || 0).toLocaleString(),
+              Number(u.output_tokens || 0).toLocaleString(),
+              Number(u.total_tokens || 0).toLocaleString(),
+            ]);
+          }
+        }
+        if (tRows.length > 0) {
+          const tokSec = document.createElement("div");
+          tokSec.className = "sub-section";
+          const th = document.createElement("div");
+          th.className = "sub-header";
+          const tt = document.createElement("span");
+          tt.className = "sub-title";
+          tt.textContent = "Ingestion Token Usage Breakdown";
+          th.appendChild(tt);
+          tokSec.appendChild(th);
+          tokSec.appendChild(buildSemanticTable(["Stage", "Model", "Input Tokens", "Output Tokens", "Total Tokens"], tRows));
+          area.appendChild(tokSec);
+        }
       }
     }
 
@@ -2276,29 +2407,52 @@
       if (e.target === uploadModal) uploadModal.close();
     });
 
-    el("excelFileInput").addEventListener("change", async (e) => {
-      const file = e.target.files[0];
-      if (!file) return;
-      el("fileLabelText").textContent = `Selected: ${file.name}`;
+    async function uploadSelectedFiles() {
+      const files = Array.from(el("excelFileInput").files || []);
+      if (files.length === 0) return false;
+      const names = files.map((f) => f.name).join(", ");
+      el("fileLabelText").textContent = `Selected (${files.length}): ${names}`;
       el("uploadStatus").className = "upload-status";
-      el("uploadStatus").textContent = `Uploading ${file.name}...`;
+      el("uploadStatus").textContent = `Uploading ${names}...`;
+      isUploading = true;
+      uploadedForSelection = false;
+      el("updateBtn").disabled = true;
       const formData = new FormData();
-      formData.append("file", file);
+      for (const f of files) {
+        formData.append("files", f);
+      }
       try {
         const res = await fetch("/api/upload", { method: "POST", body: formData });
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || "Upload failed");
+        uploadedForSelection = true;
         el("uploadStatus").textContent = data.message;
+        return true;
       } catch (err) {
+        uploadedForSelection = false;
         el("uploadStatus").className = "upload-status err";
         el("uploadStatus").textContent = `Upload error: ${err.message}`;
+        return false;
+      } finally {
+        isUploading = false;
+        el("updateBtn").disabled = false;
       }
+    }
+
+    el("excelFileInput").addEventListener("change", async () => {
+      uploadedForSelection = false;
+      await uploadSelectedFiles();
     });
 
     el("updateBtn").addEventListener("click", async () => {
+      if (isUploading) return;
+      if (el("excelFileInput").files.length > 0 && !uploadedForSelection) {
+        const ok = await uploadSelectedFiles();
+        if (!ok) return;
+      }
       el("updateBtn").disabled = true;
       el("uploadStatus").className = "upload-status";
-      el("uploadStatus").textContent = "Running gemma4:e2b Schema Profiler + Parallel Ontology & KG Sub-Agents...";
+      el("uploadStatus").textContent = "Running Agentic Schema Profiler + Parallel Ontology & KG Sub-Agents...";
       try {
         const res = await fetch("/api/update", { method: "POST" });
         const data = await res.json();
@@ -2312,6 +2466,9 @@
         shouldAutoFit = true;
         renderActiveGraph();
         renderIngestionReport(data.ingestion_report);
+        el("excelFileInput").value = "";
+        uploadedForSelection = false;
+        el("fileLabelText").textContent = "Choose .xlsx workbook or .csv file(s) to upload...";
         el("uploadStatus").textContent = `Updated freshly from ${data.state.file_name} (${data.state.kg_nodes} KG nodes, ${data.state.kg_edges} edges).`;
       } catch (err) {
         el("uploadStatus").className = "upload-status err";

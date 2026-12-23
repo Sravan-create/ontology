@@ -1,4 +1,5 @@
 import os
+import json
 import shutil
 import importlib.util
 from typing import Optional
@@ -11,6 +12,7 @@ from pydantic import BaseModel
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 UPLOAD_DIR = os.path.join(BASE_DIR, "uploads")
 STATIC_DIR = os.path.join(BASE_DIR, "static")
+STATE_FILE = os.path.join(BASE_DIR, "active_state.json")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(STATIC_DIR, exist_ok=True)
 
@@ -25,7 +27,8 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 # In-memory application state
 STATE = {
     "excel_path": engine.DEFAULT_EXCEL_PATH,
-    "pending_upload_path": None,
+    "source_paths": [engine.DEFAULT_EXCEL_PATH],
+    "pending_upload_paths": [],
     "dfs": None,
     "records": None,
     "vectors": None,
@@ -35,43 +38,68 @@ STATE = {
 }
 
 
-def _refresh_state(excel_path: str, use_agents: bool = False):
+def _refresh_state(sources, use_agents: bool = False, saved_custom_ontology=None, saved_sample_questions=None):
+    paths = [sources] if isinstance(sources, str) else list(sources)
     ingestion_report = None
-    custom_ontology = None
+    custom_ontology = saved_custom_ontology
     if use_agents:
         dfs, records, vectors, G, custom_ontology, ingestion_report = engine.load_workbook_with_agents(
-            excel_path, engine.DB_PATH
+            paths, engine.DB_PATH
         )
     else:
-        dfs, records, vectors = engine.load_workbook(excel_path, engine.DB_PATH)
-        G = engine.build_kg(dfs)
+        dfs, records, vectors = engine.load_workbook(paths, engine.DB_PATH)
+        G = engine.build_kg(dfs, custom_ontology=saved_custom_ontology)
 
-    sample_questions = []
-    try:
-        xls = pd.ExcelFile(excel_path)
-        if "eval_questions" in xls.sheet_names:
-            qdf = pd.read_excel(xls, sheet_name="eval_questions", na_filter=False)
-            for _, row in qdf.iterrows():
-                sample_questions.append({
-                    "q_id": str(row.get("q_id", "")),
-                    "question": str(row.get("question", "")),
-                    "trap": str(row.get("trap_tested", "")),
-                })
-    except Exception:
-        pass
+    _, sample_questions = engine._read_sources_to_dfs(paths)
+    if not sample_questions:
+        if ingestion_report:
+            sample_questions = ingestion_report.get("suggested_questions", [])[:5]
+        elif saved_sample_questions:
+            sample_questions = saved_sample_questions
 
-    STATE["excel_path"] = excel_path
+    STATE["excel_path"] = paths[0]
+    STATE["source_paths"] = paths
     STATE["dfs"] = dfs
     STATE["records"] = records
     STATE["vectors"] = vectors
     STATE["G"] = G
     STATE["custom_ontology"] = custom_ontology
     STATE["sample_questions"] = sample_questions
+
+    if use_agents:
+        try:
+            with open(STATE_FILE, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "source_paths": paths,
+                        "sample_questions": sample_questions,
+                        "custom_ontology": custom_ontology,
+                    },
+                    f,
+                    indent=2,
+                )
+        except Exception:
+            pass
     return ingestion_report
 
 
 @app.on_event("startup")
 def startup_event():
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            saved_paths = [p for p in saved.get("source_paths", []) if os.path.exists(p)]
+            if saved_paths:
+                _refresh_state(
+                    saved_paths,
+                    use_agents=False,
+                    saved_custom_ontology=saved.get("custom_ontology"),
+                    saved_sample_questions=saved.get("sample_questions"),
+                )
+                return
+        except Exception:
+            pass
     _refresh_state(STATE["excel_path"])
 
 
@@ -91,9 +119,12 @@ class UpdateRequest(BaseModel):
 def _state_payload():
     dfs = STATE["dfs"] or {}
     G = STATE["G"]
+    src_paths = STATE.get("source_paths") or [STATE["excel_path"]]
+    pending = STATE.get("pending_upload_paths") or []
     return {
-        "file_name": os.path.basename(STATE["excel_path"]),
-        "pending_file_name": os.path.basename(STATE["pending_upload_path"]) if STATE["pending_upload_path"] else None,
+        "file_name": ", ".join(os.path.basename(p) for p in src_paths),
+        "pending_file_name": ", ".join(os.path.basename(p) for p in pending) if pending else None,
+        "pending_file_names": [os.path.basename(p) for p in pending],
         "llm_model": engine.LLM_MODEL,
         "available_models": list(engine.ALLOWED_MODELS),
         "openai_configured": engine.is_openai_configured(),
@@ -189,6 +220,7 @@ def ask_question(req: AskRequest):
         db_path=engine.DB_PATH,
         verbose=False,
         model=target_model,
+        dfs=STATE["dfs"],
     )
 
     columns = []
@@ -209,6 +241,8 @@ def ask_question(req: AskRequest):
         "final_answer": res.get("final_answer", ""),
         "agent_steps": res.get("agent_steps", []),
         "verification": res.get("verification"),
+        "token_usage": res.get("token_usage"),
+        "sample_context": res.get("sample_context", {}),
         "error": res.get("error"),
         "retrieved_ontology": res.get("retrieved_ontology", []),
         "relevant_ontology_ids": res.get("relevant_ontology_ids", []),
@@ -229,35 +263,54 @@ def get_kg_graph():
 
 
 @app.post("/api/upload")
-async def upload_excel(file: UploadFile = File(...)):
-    if not file.filename.lower().endswith((".xlsx", ".xls")):
-        raise HTTPException(status_code=400, detail="Please upload an Excel file (.xlsx or .xls).")
+async def upload_excel(
+    files: Optional[list[UploadFile]] = File(None),
+    file: Optional[UploadFile] = File(None),
+):
+    incoming = list(files or []) + ([file] if file else [])
+    if not incoming:
+        raise HTTPException(status_code=400, detail="No files provided.")
 
-    safe_name = os.path.basename(file.filename)
-    dest_path = os.path.join(UPLOAD_DIR, safe_name)
-    with open(dest_path, "wb") as f:
-        shutil.copyfileobj(file.file, f)
+    saved_paths = []
+    saved_names = []
+    for f in incoming:
+        if not f.filename or not f.filename.lower().endswith((".xlsx", ".xls", ".csv")):
+            raise HTTPException(
+                status_code=400,
+                detail="Please upload Excel (.xlsx, .xls) or CSV (.csv) files.",
+            )
+        safe_name = os.path.basename(f.filename)
+        dest_path = os.path.join(UPLOAD_DIR, safe_name)
+        with open(dest_path, "wb") as out:
+            shutil.copyfileobj(f.file, out)
+        saved_paths.append(dest_path)
+        saved_names.append(safe_name)
 
-    STATE["pending_upload_path"] = dest_path
+    STATE["pending_upload_paths"] = saved_paths
+    joined_names = ", ".join(saved_names)
     return {
         "status": "uploaded",
-        "pending_file_name": safe_name,
-        "message": f"Uploaded '{safe_name}'. Click 'Update Ontology & KG' to process and rebuild.",
+        "pending_file_name": joined_names,
+        "pending_file_names": saved_names,
+        "message": f"Uploaded '{joined_names}'. Click 'Update Ontology & KG' to process and rebuild.",
     }
 
 
 @app.post("/api/update")
 def update_ontology_and_kg(req: Optional[UpdateRequest] = None):
-    target_path = (
-        (req.excel_path if req and req.excel_path else None)
-        or STATE["pending_upload_path"]
-        or STATE["excel_path"]
-    )
-    if not os.path.exists(target_path):
-        raise HTTPException(status_code=404, detail=f"Workbook not found: {target_path}")
+    if req and req.excel_path:
+        target_paths = [req.excel_path]
+    elif STATE.get("pending_upload_paths"):
+        target_paths = list(STATE["pending_upload_paths"])
+    else:
+        target_paths = list(STATE.get("source_paths") or [STATE["excel_path"]])
 
-    ingestion_report = _refresh_state(target_path, use_agents=True)
-    STATE["pending_upload_path"] = None
+    for p in target_paths:
+        if not os.path.exists(p):
+            raise HTTPException(status_code=404, detail=f"Workbook/CSV not found: {p}")
+
+    ingestion_report = _refresh_state(target_paths, use_agents=True)
+    STATE["pending_upload_paths"] = []
     return {
         "status": "updated",
         "state": _state_payload(),

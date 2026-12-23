@@ -38,30 +38,55 @@ _load_dotenv(os.path.join(BASE_DIR, ".env"))
 _CANDIDATE_EXCEL_PATHS = [
     os.path.join(BASE_DIR, "flight_ops_ontology_demo.xlsx"),
     os.path.join(BASE_DIR, "..", "flight_ops_ontology_demo.xlsx"),
+    os.path.join(BASE_DIR, "uploads", "flight_ops_ontology_demo.xlsx"),
 ]
 DEFAULT_EXCEL_PATH = next((p for p in _CANDIDATE_EXCEL_PATHS if os.path.exists(p)), _CANDIDATE_EXCEL_PATHS[1])
 
-# Local Ollama client (used for nomic-embed-text embeddings + gemma4 local chat)
+# Local Ollama client (used for nomic-embed-text embeddings) & vLLM Cloud Gemma-4-26B
 ollama_client = OpenAI(
     base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1"),
     api_key="ollama",
 )
+LOCAL_LLM_BASE_URL = os.getenv("LOCAL_LLM_BASE_URL", "http://164.52.198.104:8049/v1")
+LOCAL_LLM_MODEL = os.getenv("SERVED_NAME", "google/gemma-4-26B-A4B-it")
+vllm_client = OpenAI(
+    base_url=LOCAL_LLM_BASE_URL,
+    api_key="EMPTY",
+    timeout=30.0,
+)
 client = ollama_client  # backward-compatible alias
 _openai_client = None
-
-LLM_MODEL = os.getenv("LLM_MODEL", "gemma4:e4b")
-ALLOWED_MODELS = (
-    "openai:gpt-4.1-mini",
-    "openai:gpt-4o-mini",
-    "gemma4:e4b",
-    "gemma4:e2b",
-)
-EMBED_MODEL = os.getenv("EMBED_MODEL", "nomic-embed-text")
 
 
 def is_openai_configured() -> bool:
     key = os.getenv("OPENAI_API_KEY", "").strip()
     return bool(key and key != "ollama")
+
+
+LLM_MODEL = os.getenv("LLM_MODEL") or ("openai:gpt-4.1-mini" if is_openai_configured() else f"gemma:{LOCAL_LLM_MODEL}")
+ALLOWED_MODELS = (
+    "openai:gpt-4.1-mini",
+    "openai:gpt-4o-mini",
+    f"gemma:{LOCAL_LLM_MODEL}",
+)
+EMBED_MODEL = os.getenv("EMBED_MODEL", "nomic-embed-text")
+
+
+def _extract_usage(resp) -> dict:
+    usage = getattr(resp, "usage", None)
+    if usage is None:
+        return {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+    inp = int(getattr(usage, "prompt_tokens", 0) or 0)
+    out = int(getattr(usage, "completion_tokens", 0) or 0)
+    tot = int(getattr(usage, "total_tokens", 0) or (inp + out))
+    return {"input_tokens": inp, "output_tokens": out, "total_tokens": tot}
+
+
+def _sum_usage(*usages: dict) -> dict:
+    inp = sum(int(u.get("input_tokens", 0) or 0) for u in usages if u)
+    out = sum(int(u.get("output_tokens", 0) or 0) for u in usages if u)
+    tot = sum(int(u.get("total_tokens", 0) or 0) for u in usages if u)
+    return {"input_tokens": inp, "output_tokens": out, "total_tokens": tot}
 
 
 def _get_openai_client() -> OpenAI:
@@ -78,10 +103,16 @@ def _get_openai_client() -> OpenAI:
 
 
 def embed_texts(texts: list[str]) -> np.ndarray:
-    """Compute L2-normalized embeddings via local Ollama nomic-embed-text."""
+    """Compute L2-normalized embeddings via local Ollama nomic-embed-text (with OpenAI fallback)."""
     if not texts:
         return np.zeros((0, 768), dtype=np.float64)
-    resp = ollama_client.embeddings.create(model=EMBED_MODEL, input=texts)
+    try:
+        resp = ollama_client.embeddings.create(model=EMBED_MODEL, input=texts)
+    except Exception:
+        if is_openai_configured():
+            resp = _get_openai_client().embeddings.create(model="text-embedding-3-small", input=texts)
+        else:
+            raise
     vecs = np.array([item.embedding for item in resp.data], dtype=np.float64)
     norms = np.linalg.norm(vecs, axis=1, keepdims=True)
     norms = np.where(norms == 0, 1.0, norms)
@@ -201,19 +232,54 @@ ONTOLOGY_CARDS = [
 CORE_FLIGHT_SHEETS = {"flights", "airlines", "airports", "aircraft", "ops_notes"}
 
 
-# ---------------- 2. LOAD EXCEL -> SQLITE + IN-MEMORY VECTOR INDEX ----------------
-def load_workbook(excel_path: str = DEFAULT_EXCEL_PATH, db_path: str = DB_PATH):
-    """Load all data sheets from an Excel workbook into SQLite and build the semantic index."""
-    xls = pd.ExcelFile(excel_path)
-    conn = sqlite3.connect(db_path)
-    dfs = {}
+# ---------------- 2. LOAD EXCEL / CSV -> SQLITE + IN-MEMORY VECTOR INDEX ----------------
+def _sanitize_table_name(name: str, existing: dict) -> str:
+    """Sanitize Excel sheet or CSV stem to lowercase [a-z0-9_]+ for safe SQLite queries."""
+    base = re.sub(r"[^a-z0-9_]+", "_", str(name).strip().lower()).strip("_") or "table"
+    tname = base
+    idx = 2
+    while tname in existing:
+        tname = f"{base}_{idx}"
+        idx += 1
+    return tname
 
-    for sheet in xls.sheet_names:
-        if sheet == "eval_questions":
-            continue
-        df = pd.read_excel(xls, sheet_name=sheet)
+
+def _read_sources_to_dfs(sources) -> tuple[dict[str, pd.DataFrame], list[dict]]:
+    """Read one or more .xlsx/.xls/.csv files into {table_name: DataFrame} and eval_questions."""
+    paths = [sources] if isinstance(sources, str) else list(sources)
+    dfs: dict[str, pd.DataFrame] = {}
+    sample_questions: list[dict] = []
+
+    for path in paths:
+        ext = os.path.splitext(path)[1].lower()
+        if ext == ".csv":
+            stem = os.path.splitext(os.path.basename(path))[0]
+            tname = _sanitize_table_name(stem, dfs)
+            dfs[tname] = pd.read_csv(path)
+        else:
+            xls = pd.ExcelFile(path)
+            for sheet in xls.sheet_names:
+                if sheet == "eval_questions":
+                    qdf = pd.read_excel(xls, sheet_name="eval_questions", na_filter=False)
+                    for _, row in qdf.iterrows():
+                        sample_questions.append({
+                            "q_id": str(row.get("q_id", "")),
+                            "question": str(row.get("question", "")),
+                            "trap": str(row.get("trap_tested", "")),
+                        })
+                    continue
+                tname = _sanitize_table_name(sheet, dfs)
+                dfs[tname] = pd.read_excel(xls, sheet_name=sheet)
+
+    return dfs, sample_questions
+
+
+def load_workbook(excel_path: str = DEFAULT_EXCEL_PATH, db_path: str = DB_PATH):
+    """Load all data sheets from Excel/CSV source(s) into SQLite and build the semantic index."""
+    dfs, _ = _read_sources_to_dfs(excel_path)
+    conn = sqlite3.connect(db_path)
+    for sheet, df in dfs.items():
         df.to_sql(sheet, conn, if_exists="replace", index=False)
-        dfs[sheet] = df
     conn.close()
 
     records = []
@@ -250,7 +316,8 @@ def load_workbook(excel_path: str = DEFAULT_EXCEL_PATH, db_path: str = DB_PATH):
             ))
 
     vectors = embed_texts([r[3] for r in records])
-    print(f"Loaded {len(dfs)} tables from {os.path.basename(excel_path)} into {os.path.basename(db_path)} + embedded {len(records)} items.")
+    src_desc = os.path.basename(excel_path) if isinstance(excel_path, str) else ", ".join(os.path.basename(p) for p in excel_path)
+    print(f"Loaded {len(dfs)} tables from {src_desc} into {os.path.basename(db_path)} + embedded {len(records)} items.")
     return dfs, records, vectors
 
 
@@ -316,8 +383,37 @@ def _deterministic_schema_profile(dfs: dict) -> tuple[str, list[dict], dict]:
     return "\n\n".join(ddl_blocks), schema_summary, table_meta
 
 
-def _profile_schema_and_ddl(dfs: dict) -> tuple[str, list[dict], dict, str]:
-    """Stage 1: gemma4:e2b Schema Profiler & PostgreSQL DDL Generator."""
+def _detect_overlapping_columns(dfs: dict) -> list[dict]:
+    """Detect columns shared across 2+ tables (e.g. department, user_id, category, status)."""
+    col_to_tables: dict[str, list[str]] = {}
+    for tname, df in dfs.items():
+        for col in df.columns:
+            c = str(col)
+            col_to_tables.setdefault(c, []).append(tname)
+
+    overlaps = []
+    for col, tables in col_to_tables.items():
+        if len(tables) < 2:
+            continue
+        # Verify non-empty value overlap between at least two tables
+        val_sets = []
+        for t in tables:
+            vals = set(dfs[t][col].dropna().astype(str).head(500).tolist())
+            val_sets.append((t, vals))
+        base_t, base_vals = val_sets[0]
+        for other_t, other_vals in val_sets[1:]:
+            if base_vals & other_vals:
+                overlaps.append({
+                    "column": col,
+                    "source_table": other_t,
+                    "target_table": base_t,
+                    "tables": tables,
+                })
+    return overlaps
+
+
+def _profile_schema_and_ddl(dfs: dict, ingest_model: str) -> tuple[str, list[dict], dict, list[dict], dict]:
+    """Stage 1: Schema Profiler & PostgreSQL DDL Generator."""
     det_ddl, det_summary, det_meta = _deterministic_schema_profile(dfs)
 
     preview_payload = []
@@ -335,20 +431,22 @@ def _profile_schema_and_ddl(dfs: dict) -> tuple[str, list[dict], dict, str]:
 
     system_prompt = (
         "You are a PostgreSQL Schema Profiler & DDL Generator. "
-        "Given Excel table schemas and 3 sample rows per table, return ONLY valid JSON with keys:\n"
+        "Given table schemas and 3 sample rows per table, return ONLY valid JSON with keys:\n"
         "- 'tables': list of objects, each with 'table' (str), 'primary_key' (str or null), "
         "'description' (str), 'columns' (list of {'name': str, 'pg_type': str}), "
         "'foreign_keys' (list of {'column': str, 'ref_table': str, 'ref_column': str}).\n"
         "- 'postgres_ddl': clean SQL string containing CREATE TABLE IF NOT EXISTS statements for all tables."
     )
-    user_prompt = f"Profile these tables and generate PostgreSQL DDL:\n{json.dumps(preview_payload, default=str)}"
+    user_prompt = f"Profile these tables and generate PostgreSQL DDL:\n{json.dumps(preview_payload, default=str)[:6000]}"
 
     postgres_ddl = det_ddl
     schema_summary = det_summary
     table_meta = det_meta
+    usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "model": "deterministic"}
 
     try:
-        prof = _call_llm(system_prompt, user_prompt, model="gemma4:e2b", num_predict=900)
+        prof, raw_usage = _call_llm_with_usage(system_prompt, user_prompt, model=ingest_model, num_predict=900)
+        usage = {**raw_usage, "model": ingest_model if raw_usage.get("total_tokens", 0) > 0 else "deterministic"}
         if isinstance(prof.get("postgres_ddl"), str) and "CREATE TABLE" in prof["postgres_ddl"].upper():
             postgres_ddl = prof["postgres_ddl"].strip()
 
@@ -388,7 +486,7 @@ def _profile_schema_and_ddl(dfs: dict) -> tuple[str, list[dict], dict, str]:
     except Exception:
         pass
 
-    return postgres_ddl, schema_summary, table_meta, preview_payload
+    return postgres_ddl, schema_summary, table_meta, preview_payload, usage
 
 
 def _load_storage_backend(dfs: dict, db_path: str, postgres_ddl: str) -> str:
@@ -422,47 +520,101 @@ def _load_storage_backend(dfs: dict, db_path: str, postgres_ddl: str) -> str:
     return "SQLite (PostgreSQL DDL generated)"
 
 
+def _compact_agent_context(dfs: dict) -> list[dict]:
+    """Build compact JSON context (capped cols/rows for wide/multi-sheet workbooks) to save tokens."""
+    many_tables = len(dfs) > 6
+    col_cap = 20 if many_tables else 40
+    row_cap = 1 if many_tables else 2
+    ctx = []
+    for tname, df in dfs.items():
+        cols = [str(c) for c in df.columns[:col_cap]]
+        sample_rows = [
+            {
+                str(k): (
+                    str(_json_safe_value(v))[:60]
+                    if isinstance(_json_safe_value(v), str) and len(str(_json_safe_value(v))) > 60
+                    else _json_safe_value(v)
+                )
+                for k, v in row.items()
+            }
+            for row in df[cols].head(row_cap).to_dict(orient="records")
+        ]
+        ctx.append({
+            "table": tname,
+            "rows": int(len(df)),
+            "total_columns": int(len(df.columns)),
+            "columns": cols,
+            "sample_rows": sample_rows,
+        })
+    return ctx
+
+
 def _subagent_ontology_builder(
     dfs: dict,
     schema_summary: list[dict],
     table_meta: dict,
     postgres_ddl: str,
     preview_payload: list[dict],
-) -> tuple[list[tuple], list[dict], dict]:
-    """Stage 2 Sub-Agent A: Ontology & Rule Builder using gemma4:e2b."""
+    overlaps: list[dict],
+    ingest_model: str,
+) -> tuple[list[tuple], list[dict], dict, dict]:
+    """Stage 2 Sub-Agent A: Ontology, Concept, Rule & Suggested Questions Builder."""
     t0 = time.perf_counter()
     is_core_flight = set(CORE_FLIGHT_SHEETS).issubset(dfs.keys())
+    compact_ctx = _compact_agent_context(dfs)
 
     system_prompt = (
-        "You are Sub-Agent A (Ontology Builder). Given profiled tables, sample rows, and PostgreSQL DDL, "
+        "You are Sub-Agent A (Ontology Builder). Given compact table schemas (columns[:40] and 2 sample rows), "
         "return ONLY valid JSON with keys:\n"
         "- 'tables': list of {'id': table_name, 'label': table_name, 'synonyms': [str], 'description': str}\n"
-        "- 'rules': list of {'id': 'rule_...', 'label': str, 'targets': [table_name], 'content': str}\n"
+        "- 'concepts': 3-5 logical domain concepts {'id': 'concept_...', 'label': str, 'targets': [table_name], 'description': str}\n"
+        "- 'rules': 3-5 KPI/domain rules {'id': 'rule_...', 'label': str, 'targets': [table_name], 'content': str}\n"
+        "- 'suggested_questions': 5 specific, answerable questions grounded in the actual column names & sample rows: "
+        "[{'q_id': 'Q1', 'question': str, 'trap': str}, ...]\n"
         "- 'summary': 1-sentence summary of the ontology."
     )
     user_prompt = (
-        f"Schema Summary:\n{json.dumps(schema_summary)}\n\n"
-        f"PostgreSQL DDL:\n{postgres_ddl[:2000]}\n\n"
-        f"Sample Rows:\n{json.dumps(preview_payload, default=str)[:2000]}"
+        f"Tables:\n{json.dumps(compact_ctx, default=str)}\n\n"
+        f"Overlapping Columns:\n{json.dumps(overlaps)[:800]}"
     )
 
     llm_tables = {}
+    llm_concepts = []
     llm_rules = []
+    suggested_questions = []
     summary_text = ""
+    usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "model": "deterministic"}
 
     try:
-        resp = _call_llm(system_prompt, user_prompt, model="gemma4:e2b", num_predict=800)
+        resp, raw_usage = _call_llm_with_usage(system_prompt, user_prompt, model=ingest_model, num_predict=1400)
+        usage = {**raw_usage, "model": ingest_model if raw_usage.get("total_tokens", 0) > 0 else "deterministic"}
         for t in resp.get("tables", []):
             if isinstance(t, dict) and t.get("id"):
                 llm_tables[str(t["id"])] = t
+        for c in resp.get("concepts", []):
+            if isinstance(c, dict) and c.get("id") and c.get("label"):
+                llm_concepts.append({
+                    "id": str(c["id"]),
+                    "kind": "concept",
+                    "label": str(c["label"]),
+                    "targets": [str(x) for x in c.get("targets", []) if x in dfs] or list(dfs.keys())[:1],
+                    "content": str(c.get("description") or c["label"]),
+                })
         for r in resp.get("rules", []):
             if isinstance(r, dict) and r.get("id") and r.get("content"):
                 llm_rules.append({
                     "id": str(r["id"]),
                     "kind": "rule",
                     "label": str(r.get("label") or r["id"]),
-                    "targets": [str(x) for x in r.get("targets", []) if x in dfs],
+                    "targets": [str(x) for x in r.get("targets", []) if x in dfs] or list(dfs.keys())[:1],
                     "content": str(r["content"]),
+                })
+        for idx, sq in enumerate(resp.get("suggested_questions", [])[:5], start=1):
+            if isinstance(sq, dict) and sq.get("question"):
+                suggested_questions.append({
+                    "q_id": str(sq.get("q_id") or f"Q{idx}"),
+                    "question": str(sq["question"]),
+                    "trap": str(sq.get("trap") or "Domain KPI"),
                 })
         summary_text = str(resp.get("summary") or "")
     except Exception:
@@ -471,6 +623,15 @@ def _subagent_ontology_builder(
     records = []
     custom_ontology_cards = []
     known_cards = {c["label"]: c for c in ONTOLOGY_CARDS if c["kind"] == "table"}
+
+    # Merge overlapping column foreign keys into table_meta
+    overlap_fks_by_table: dict[str, list[dict]] = {}
+    for ov in overlaps:
+        overlap_fks_by_table.setdefault(ov["source_table"], []).append({
+            "column": ov["column"],
+            "ref_table": ov["target_table"],
+            "ref_column": ov["column"],
+        })
 
     for sheet, df in dfs.items():
         if is_core_flight and sheet in known_cards:
@@ -493,13 +654,14 @@ def _subagent_ontology_builder(
             if desc:
                 content += f" {desc}"
             content += f" Columns: {cols_desc}."
+            fks = list(table_meta.get(sheet, {}).get("foreign_keys", [])) + overlap_fks_by_table.get(sheet, [])
             records.append((sheet, "table", sheet, content))
             custom_ontology_cards.append({
                 "id": sheet,
                 "kind": "table",
                 "label": sheet,
                 "content": content,
-                "foreign_keys": table_meta.get(sheet, {}).get("foreign_keys", []),
+                "foreign_keys": fks,
             })
 
     rules_count = 0
@@ -516,6 +678,8 @@ def _subagent_ontology_builder(
                 custom_ontology_cards.append(r)
                 rules_count += 1
     else:
+        for c in llm_concepts:
+            custom_ontology_cards.append(c)
         for r in llm_rules:
             records.append((r["id"], "rule", r["label"], r["content"]))
             custom_ontology_cards.append(r)
@@ -535,37 +699,178 @@ def _subagent_ontology_builder(
         summary_text = f"Built {len(dfs)} table card(s) and {rules_count} domain/KPI rule(s)."
 
     return records, custom_ontology_cards, {
+        "model": usage.get("model", ingest_model),
         "duration_ms": duration_ms,
         "tables_count": len(dfs),
         "rules_count": rules_count,
+        "concepts_count": len(llm_concepts),
+        "suggested_questions": suggested_questions,
         "summary": summary_text,
-    }
+    }, usage
+
+
+def _pick_row_id_col(df: pd.DataFrame, suggested_col: str = None) -> str:
+    """Pick a good non-date ID/flight column for row nodes."""
+    if suggested_col and suggested_col in df.columns:
+        s = df[suggested_col]
+        if not pd.api.types.is_datetime64_any_dtype(s) and "date" not in suggested_col.lower():
+            return suggested_col
+    for c in df.columns:
+        cl = str(c).lower()
+        if any(k in cl for k in ("flight_id", "flight_no", "flight_number", "ticket_id", "txn_id", "emp_id", "id", "reg")):
+            if not pd.api.types.is_datetime64_any_dtype(df[c]) and "date" not in cl:
+                return str(c)
+    for c in df.columns:
+        if not pd.api.types.is_datetime64_any_dtype(df[c]) and "date" not in str(c).lower():
+            return str(c)
+    return str(df.columns[0])
+
+
+def _build_custom_kg(
+    dfs: dict,
+    sheets: list[str],
+    inferred_nodes: dict,
+    inferred_edges: list[dict],
+    entity_hubs: list[dict],
+    overlaps: list[dict],
+    G: nx.DiGraph = None,
+    is_core_flight: bool = False,
+) -> tuple[nx.DiGraph, list[dict]]:
+    """Build connected entity-hub KG for non-core/arbitrary sheets."""
+    if G is None:
+        G = nx.DiGraph()
+
+    base_cap = 60 if any(len(df) > 120 for df in dfs.values()) else 120
+    MAX_KG_ROWS_PER_TABLE = max(12, min(base_cap, 300 // max(1, len(sheets)))) if len(sheets) > 6 else base_cap
+    row_node_ids: dict[tuple[str, int], str] = {}
+    _RESERVED_NODE_KEYS = {"id", "type", "label", "node_for_adding"}
+
+    for sheet in sheets:
+        df = dfs[sheet]
+        if df.empty or len(df.columns) == 0:
+            continue
+        ncfg = inferred_nodes.get(sheet, {})
+        id_col = _pick_row_id_col(df, ncfg.get("id_col"))
+        label_col = ncfg.get("label_col") if ncfg.get("label_col") in df.columns else id_col
+        node_type = str(ncfg.get("node_type") or sheet)
+        for idx, r in df.head(MAX_KG_ROWS_PER_TABLE).iterrows():
+            raw_id = r[id_col]
+            val_str = str(raw_id).strip() if pd.notna(raw_id) else f"row_{idx}"
+            nid = f"{sheet}#{idx}:{val_str}"
+            props = {
+                (f"col_{k}" if str(k) in _RESERVED_NODE_KEYS else str(k)): _json_safe_value(v)
+                for k, v in r.items()
+            }
+            lbl = str(r[label_col]).strip() if pd.notna(r[label_col]) else val_str
+            G.add_node(nid, type=node_type, label=lbl, **props)
+            row_node_ids[(sheet, idx)] = nid
+
+    # Connect inferred edges
+    for edge in inferred_edges:
+        st, sc = edge["source_table"], edge["source_col"]
+        tt, tc = edge["target_table"], edge["target_col"]
+        rel = edge["rel"]
+        if st in CORE_FLIGHT_SHEETS and tt in CORE_FLIGHT_SHEETS and is_core_flight:
+            continue
+        if st not in dfs or tt not in dfs:
+            continue
+        sdf, tdf = dfs[st].head(MAX_KG_ROWS_PER_TABLE), dfs[tt].head(MAX_KG_ROWS_PER_TABLE)
+        if sc not in sdf.columns or tc not in tdf.columns:
+            continue
+        t_lookup = {}
+        for idx, tr in tdf.iterrows():
+            tv = tr[tc]
+            if pd.notna(tv) and (tt, idx) in row_node_ids:
+                t_lookup[str(tv)] = row_node_ids[(tt, idx)]
+        for idx, sr in sdf.iterrows():
+            sv = sr[sc]
+            if pd.notna(sv) and str(sv) in t_lookup and (st, idx) in row_node_ids:
+                G.add_edge(row_node_ids[(st, idx)], t_lookup[str(sv)], rel=rel)
+
+    def _link_hub_column(tname: str, col: str, entity_type: str, rel: str):
+        if tname not in dfs or col not in dfs[tname].columns:
+            return
+        tdf = dfs[tname].head(MAX_KG_ROWS_PER_TABLE)
+        for idx, row in tdf.iterrows():
+            val = row.get(col)
+            if pd.isna(val):
+                continue
+            sval = str(val).strip()
+            if not sval:
+                continue
+            hub_id = f"{entity_type}:{sval}"
+            if not G.has_node(hub_id):
+                G.add_node(hub_id, type=entity_type, label=sval)
+            sid = row_node_ids.get((tname, idx))
+            if sid and G.has_node(sid):
+                G.add_edge(sid, hub_id, rel=rel)
+
+    for h in entity_hubs:
+        if h["table"] in CORE_FLIGHT_SHEETS and is_core_flight:
+            continue
+        _link_hub_column(h["table"], h["col"], h["entity_type"], h["rel"])
+
+    for ov in overlaps:
+        col = ov["column"]
+        for t in ov["tables"]:
+            if t in CORE_FLIGHT_SHEETS and is_core_flight:
+                continue
+            _link_hub_column(t, col, col, f"HAS_{col.upper()}")
+
+    # Deterministic safety net if 0 edges exist
+    used_hubs = list(entity_hubs)
+    if G.number_of_edges() == 0:
+        for tname in sheets:
+            tdf = dfs[tname].head(MAX_KG_ROWS_PER_TABLE)
+            picked = 0
+            for col in tdf.columns:
+                if picked >= 4:
+                    break
+                s = tdf[col]
+                if pd.api.types.is_numeric_dtype(s) or pd.api.types.is_datetime64_any_dtype(s):
+                    continue
+                nunq = s.dropna().astype(str).nunique()
+                if 2 <= nunq <= 40:
+                    _link_hub_column(tname, str(col), str(col), f"HAS_{str(col).upper()}")
+                    used_hubs.append({"table": tname, "col": str(col), "entity_type": str(col), "rel": f"HAS_{str(col).upper()}"})
+                    picked += 1
+
+    return G, used_hubs
 
 
 def _subagent_kg_builder(
     dfs: dict,
     schema_summary: list[dict],
     preview_payload: list[dict],
-) -> tuple[nx.DiGraph, dict]:
-    """Stage 2 Sub-Agent B: Knowledge Graph Builder using gemma4:e2b."""
+    overlaps: list[dict],
+    ingest_model: str,
+) -> tuple[nx.DiGraph, dict, dict, dict]:
+    """Stage 2 Sub-Agent B: Knowledge Graph Builder."""
     t0 = time.perf_counter()
     is_core_flight = set(CORE_FLIGHT_SHEETS).issubset(dfs.keys())
+    compact_ctx = _compact_agent_context(dfs)
 
     system_prompt = (
-        "You are Sub-Agent B (Knowledge Graph Builder). Given table schemas and 3 sample rows per table, "
+        "You are Sub-Agent B (Knowledge Graph Builder). Given compact table schemas (columns[:40] and 2 sample rows), "
         "return ONLY valid JSON with keys:\n"
         "- 'nodes': list of {'table': str, 'node_type': str, 'id_col': str, 'label_col': str}\n"
-        "- 'edges': list of {'source_table': str, 'source_col': str, 'target_table': str, 'target_col': str, 'rel': str}"
+        "- 'edges': list of {'source_table': str, 'source_col': str, 'target_table': str, 'target_col': str, 'rel': str}\n"
+        "- 'entity_hubs': up to 5 key categorical/entity columns per table: "
+        "[{'table': str, 'col': str, 'entity_type': str, 'rel': str}]"
     )
     user_prompt = (
-        f"Schema Summary:\n{json.dumps(schema_summary)}\n\n"
-        f"Sample Rows:\n{json.dumps(preview_payload, default=str)[:2500]}"
+        f"Tables:\n{json.dumps(compact_ctx, default=str)}\n\n"
+        f"Overlapping Columns:\n{json.dumps(overlaps)[:800]}"
     )
 
     inferred_nodes = {}
     inferred_edges = []
+    entity_hubs = []
+    usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "model": "deterministic"}
+
     try:
-        resp = _call_llm(system_prompt, user_prompt, model="gemma4:e2b", num_predict=800)
+        resp, raw_usage = _call_llm_with_usage(system_prompt, user_prompt, model=ingest_model, num_predict=1000)
+        usage = {**raw_usage, "model": ingest_model if raw_usage.get("total_tokens", 0) > 0 else "deterministic"}
         for n in resp.get("nodes", []):
             if isinstance(n, dict) and n.get("table") in dfs:
                 inferred_nodes[n["table"]] = n
@@ -584,6 +889,14 @@ def _subagent_kg_builder(
                     "target_col": str(e["target_col"]),
                     "rel": str(e.get("rel") or "RELATED_TO"),
                 })
+        for h in resp.get("entity_hubs", []):
+            if isinstance(h, dict) and h.get("table") in dfs and h.get("col") in dfs[h["table"]].columns:
+                entity_hubs.append({
+                    "table": str(h["table"]),
+                    "col": str(h["col"]),
+                    "entity_type": str(h.get("entity_type") or h["col"]),
+                    "rel": str(h.get("rel") or f"HAS_{str(h['col']).upper()}"),
+                })
     except Exception:
         pass
 
@@ -594,114 +907,90 @@ def _subagent_kg_builder(
         G = nx.DiGraph()
         extra_sheets = list(dfs.keys())
 
-    # Build nodes for any non-core sheets (or all sheets for arbitrary workbooks)
-    table_val_to_nid = {}
-    for sheet in extra_sheets:
-        df = dfs[sheet]
-        if df.empty or len(df.columns) == 0:
-            continue
-        ncfg = inferred_nodes.get(sheet, {})
-        id_col = ncfg.get("id_col") if ncfg.get("id_col") in df.columns else df.columns[0]
-        label_col = ncfg.get("label_col") if ncfg.get("label_col") in df.columns else id_col
-        node_type = str(ncfg.get("node_type") or sheet)
-        val_map = {}
-        for idx, r in df.iterrows():
-            raw_id = r[id_col]
-            nid = f"{sheet}:{raw_id}" if pd.notna(raw_id) else f"{sheet}:row_{idx}"
-            if not is_core_flight and pd.notna(raw_id) and str(raw_id) not in G:
-                nid = str(raw_id)
-            props = {str(k): _json_safe_value(v) for k, v in r.items()}
-            lbl = str(r[label_col]) if pd.notna(r[label_col]) else nid
-            G.add_node(nid, type=node_type, label=lbl, **props)
-            if pd.notna(raw_id):
-                val_map[str(raw_id)] = nid
-        table_val_to_nid[sheet] = (id_col, val_map)
-
-    # Connect inferred edges for extra/custom sheets
     if not is_core_flight or extra_sheets:
-        for edge in inferred_edges:
-            st, sc = edge["source_table"], edge["source_col"]
-            tt, tc = edge["target_table"], edge["target_col"]
-            rel = edge["rel"]
-            if st in CORE_FLIGHT_SHEETS and tt in CORE_FLIGHT_SHEETS and is_core_flight:
-                continue
-            sdf, tdf = dfs[st], dfs[tt]
-            if sc not in sdf.columns or tc not in tdf.columns:
-                continue
-            # Build lookup from target column value -> target node ID
-            t_lookup = {}
-            for idx, tr in tdf.iterrows():
-                tv = tr[tc]
-                if pd.isna(tv):
-                    continue
-                t_pk = tdf.columns[0]
-                cand_id = str(tr[t_pk]) if pd.notna(tr[t_pk]) else f"{tt}:row_{idx}"
-                if G.has_node(cand_id):
-                    t_lookup[str(tv)] = cand_id
-                elif G.has_node(f"{tt}:{cand_id}"):
-                    t_lookup[str(tv)] = f"{tt}:{cand_id}"
-            for idx, sr in sdf.iterrows():
-                sv = sr[sc]
-                if pd.isna(sv) or str(sv) not in t_lookup:
-                    continue
-                s_pk = sdf.columns[0]
-                cand_sid = str(sr[s_pk]) if pd.notna(sr[s_pk]) else f"{st}:row_{idx}"
-                sid = cand_sid if G.has_node(cand_sid) else f"{st}:{cand_sid}"
-                if G.has_node(sid):
-                    G.add_edge(sid, t_lookup[str(sv)], rel=rel)
+        G, entity_hubs = _build_custom_kg(
+            dfs, extra_sheets, inferred_nodes, inferred_edges, entity_hubs, overlaps, G=G, is_core_flight=is_core_flight
+        )
 
     duration_ms = int((time.perf_counter() - t0) * 1000)
+    inferred_rel_strs = [
+        f"{e['source_table']}.{e['source_col']} -> {e['target_table']}.{e['target_col']} ({e['rel']})"
+        for e in inferred_edges
+    ] + [
+        f"{ov['source_table']}.{ov['column']} <-> {ov['target_table']}.{ov['column']} (SHARED_{ov['column'].upper()})"
+        for ov in overlaps
+    ]
+    kg_spec = {
+        "inferred_nodes": inferred_nodes,
+        "inferred_edges": inferred_edges,
+        "entity_hubs": entity_hubs,
+        "overlaps": overlaps,
+    }
     return G, {
+        "model": usage.get("model", ingest_model),
         "duration_ms": duration_ms,
         "nodes": int(G.number_of_nodes()),
         "edges": int(G.number_of_edges()),
-        "inferred_relations": [f"{e['source_table']}.{e['source_col']} -> {e['target_table']}.{e['target_col']} ({e['rel']})" for e in inferred_edges],
-    }
+        "inferred_relations": list(dict.fromkeys(inferred_rel_strs)),
+    }, usage, kg_spec
 
 
 def load_workbook_with_agents(excel_path: str = DEFAULT_EXCEL_PATH, db_path: str = DB_PATH):
-    """Intelligent 3-stage upload & update pipeline powered by gemma4:e2b."""
-    xls = pd.ExcelFile(excel_path)
-    dfs = {}
-    for sheet in xls.sheet_names:
-        if sheet == "eval_questions":
-            continue
-        dfs[sheet] = pd.read_excel(xls, sheet_name=sheet)
+    """Intelligent 3-stage upload & update pipeline (OpenAI gpt-4.1-mini default when configured, else vLLM Gemma)."""
+    ingest_model = "openai:gpt-4.1-mini" if is_openai_configured() else f"gemma:{LOCAL_LLM_MODEL}"
+    dfs, _ = _read_sources_to_dfs(excel_path)
+    overlaps = _detect_overlapping_columns(dfs)
 
     # Stage 1: Schema Profiler & PostgreSQL DDL Generator
-    postgres_ddl, schema_summary, table_meta, preview_payload = _profile_schema_and_ddl(dfs)
+    postgres_ddl, schema_summary, table_meta, preview_payload, profiler_usage = _profile_schema_and_ddl(
+        dfs, ingest_model
+    )
     storage_backend = _load_storage_backend(dfs, db_path, postgres_ddl)
 
-    # Stage 2: 2 Parallel Sub-Agents (Ontology Builder + KG Builder) using gemma4:e2b
+    # Stage 2: 2 Parallel Sub-Agents (Ontology Builder + KG Builder)
     with ThreadPoolExecutor(max_workers=2) as pool:
         fut_ont = pool.submit(
-            _subagent_ontology_builder, dfs, schema_summary, table_meta, postgres_ddl, preview_payload
+            _subagent_ontology_builder,
+            dfs, schema_summary, table_meta, postgres_ddl, preview_payload, overlaps, ingest_model,
         )
         fut_kg = pool.submit(
-            _subagent_kg_builder, dfs, schema_summary, preview_payload
+            _subagent_kg_builder,
+            dfs, schema_summary, preview_payload, overlaps, ingest_model,
         )
-        (records, custom_ontology, ont_report) = fut_ont.result()
-        (G, kg_report) = fut_kg.result()
+        (records, custom_ontology, ont_report, ont_usage) = fut_ont.result()
+        (G, kg_report, kg_usage, kg_spec) = fut_kg.result()
+
+    custom_ontology.append({"id": "__kg_spec__", "kind": "kg_spec", "kg_spec": kg_spec})
 
     # Stage 3: Re-embed all ontology cards & notes
     vectors = embed_texts([r[3] for r in records])
+
+    total_usage = _sum_usage(profiler_usage, ont_usage, kg_usage)
+    token_usage = {
+        "schema_profiler": profiler_usage,
+        "ontology_builder": ont_usage,
+        "kg_builder": kg_usage,
+        "total": total_usage,
+    }
 
     ingestion_report = {
         "postgres_ddl": postgres_ddl,
         "schema_summary": schema_summary,
         "subagent_ontology": ont_report,
         "subagent_kg": kg_report,
+        "suggested_questions": ont_report.get("suggested_questions", []),
         "storage_backend": storage_backend,
+        "token_usage": token_usage,
     }
     print(
-        f"Agentic load complete: {len(dfs)} tables ({storage_backend}), "
-        f"{G.number_of_nodes()} KG nodes, {G.number_of_edges()} KG edges, {len(records)} embeddings."
+        f"[INGESTION] tables={len(dfs)} ({storage_backend}) kg={G.number_of_nodes()}n/{G.number_of_edges()}e "
+        f"tokens(in={total_usage['input_tokens']}, out={total_usage['output_tokens']}, total={total_usage['total_tokens']})"
     )
     return dfs, records, vectors, G, custom_ontology, ingestion_report
 
 
 # ---------------- 3. BUILD KNOWLEDGE GRAPH (NetworkX) ----------------
-def build_kg(dfs: dict) -> nx.DiGraph:
+def build_kg(dfs: dict, custom_ontology: list[dict] = None) -> nx.DiGraph:
     G = nx.DiGraph()
     if set(CORE_FLIGHT_SHEETS).issubset(dfs.keys()):
         for _, r in dfs["airlines"].iterrows():
@@ -767,13 +1056,22 @@ def build_kg(dfs: dict) -> nx.DiGraph:
             if G.has_node(ref_id):
                 G.add_edge(ref_id, nid, rel="HAS_NOTE")
     else:
-        # Generic fallback KG builder for arbitrary Excel workbooks
-        for sheet, df in dfs.items():
-            pk_col = df.columns[0]
-            for idx, r in df.iterrows():
-                nid = f"{sheet}:{r[pk_col]}" if pd.notna(r[pk_col]) else f"{sheet}:row_{idx}"
-                props = {str(k): (None if pd.isna(v) else str(v)) for k, v in r.items()}
-                G.add_node(nid, type=sheet, label=str(r[pk_col]), **props)
+        kg_spec = {}
+        if custom_ontology:
+            for item in custom_ontology:
+                if item.get("kind") == "kg_spec" and isinstance(item.get("kg_spec"), dict):
+                    kg_spec = item["kg_spec"]
+                    break
+        _build_custom_kg(
+            dfs,
+            list(dfs.keys()),
+            kg_spec.get("inferred_nodes", {}),
+            kg_spec.get("inferred_edges", []),
+            kg_spec.get("entity_hubs", []),
+            kg_spec.get("overlaps", []) or _detect_overlapping_columns(dfs),
+            G=G,
+            is_core_flight=False,
+        )
 
     print(f"Built KG: {G.number_of_nodes()} nodes, {G.number_of_edges()} edges.")
     return G
@@ -883,6 +1181,16 @@ def export_ontology_graph(dfs: dict, custom_ontology: list[dict] = None) -> dict
                     for target in item.get("targets", []):
                         if target in dfs:
                             links.append({"source": item["id"], "target": target, "rel": "GOVERNS"})
+                elif item.get("kind") == "concept":
+                    nodes.append({
+                        "id": item["id"],
+                        "type": "Concept",
+                        "label": item.get("label", item["id"]),
+                        "description": item.get("content", ""),
+                    })
+                    for target in item.get("targets", []):
+                        if target in dfs:
+                            links.append({"source": item["id"], "target": target, "rel": "CONCEPT_OF"})
 
     return {"nodes": nodes, "links": links}
 
@@ -986,7 +1294,12 @@ def retrieve_context(
 
 
 # ---------------- 5. LLM ROUTER + SQL EXECUTION ----------------
-def _call_llm(system_prompt: str, user_prompt: str, model: str = None, num_predict: int = 400) -> dict:
+def _call_llm_with_usage(
+    system_prompt: str,
+    user_prompt: str,
+    model: str = None,
+    num_predict: int = 400,
+) -> tuple[dict, dict]:
     target_model = model or LLM_MODEL
     messages = [
         {"role": "system", "content": system_prompt},
@@ -998,11 +1311,34 @@ def _call_llm(system_prompt: str, user_prompt: str, model: str = None, num_predi
         resp = _get_openai_client().chat.completions.create(
             model=api_model,
             temperature=0,
-            max_tokens=num_predict,
             response_format={"type": "json_object"},
             messages=messages,
         )
-        return json.loads(resp.choices[0].message.content)
+        return json.loads(resp.choices[0].message.content), _extract_usage(resp)
+
+    if target_model.startswith("gemma:"):
+        vllm_model = target_model.split(":", 1)[1]
+        vllm_kwargs = dict(
+            model=vllm_model,
+            temperature=0,
+            response_format={"type": "json_object"},
+            messages=messages,
+        )
+        try:
+            resp = vllm_client.chat.completions.create(
+                **vllm_kwargs,
+                extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+            )
+        except Exception:
+            try:
+                resp = vllm_client.chat.completions.create(**vllm_kwargs)
+            except Exception:
+                vllm_kwargs.pop("response_format", None)
+                resp = vllm_client.chat.completions.create(**vllm_kwargs)
+        raw = resp.choices[0].message.content.strip()
+        if raw.startswith("```"):
+            raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.DOTALL).strip()
+        return json.loads(raw), _extract_usage(resp)
 
     kwargs = dict(
         model=target_model,
@@ -1016,7 +1352,7 @@ def _call_llm(system_prompt: str, user_prompt: str, model: str = None, num_predi
             extra_body={
                 "keep_alive": "30m",
                 "think": False,
-                "options": {"num_ctx": 4096, "num_predict": num_predict},
+                "options": {"num_ctx": 4096},
             },
         )
     except TypeError:
@@ -1027,7 +1363,7 @@ def _call_llm(system_prompt: str, user_prompt: str, model: str = None, num_predi
             try:
                 resp = ollama_client.chat.completions.create(
                     **kwargs,
-                    extra_body={"keep_alive": "30m", "options": {"num_ctx": 4096, "num_predict": num_predict}},
+                    extra_body={"keep_alive": "30m", "options": {"num_ctx": 4096}},
                 )
             except Exception:
                 resp = ollama_client.chat.completions.create(**kwargs)
@@ -1035,7 +1371,12 @@ def _call_llm(system_prompt: str, user_prompt: str, model: str = None, num_predi
             resp = ollama_client.chat.completions.create(**kwargs)
         else:
             raise
-    return json.loads(resp.choices[0].message.content)
+    return json.loads(resp.choices[0].message.content), _extract_usage(resp)
+
+
+def _call_llm(system_prompt: str, user_prompt: str, model: str = None, num_predict: int = 400) -> dict:
+    parsed, _ = _call_llm_with_usage(system_prompt, user_prompt, model=model, num_predict=num_predict)
+    return parsed
 
 
 def _format_scalar(val) -> str:
@@ -1054,10 +1395,11 @@ def _humanize_col(col: str) -> str:
     return str(col).replace("_", " ").strip()
 
 
-def _synthesize_sql_answer(question: str, df: pd.DataFrame, model_name: str = None) -> str:
-    """Synthesize a crisp, grammatically polished executive sentence from the SQL result DataFrame."""
+def _synthesize_sql_answer(question: str, df: pd.DataFrame, model_name: str = None) -> tuple[str, dict]:
+    """Synthesize a crisp, grammatically polished executive sentence and return (text, usage)."""
+    zero_usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
     if df is None or df.empty:
-        return "No matching records were found for your query."
+        return "No matching records were found for your query.", zero_usage
 
     n_rows = len(df)
     table_preview = df.head(15).to_string(index=False)
@@ -1067,8 +1409,16 @@ def _synthesize_sql_answer(question: str, df: pd.DataFrame, model_name: str = No
     try:
         active_model = model_name or LLM_MODEL
         is_openai = active_model.startswith("openai:")
-        client_obj = _get_openai_client() if is_openai else ollama_client
-        target_model = active_model.split(":", 1)[1] if is_openai else active_model
+        is_vllm = active_model.startswith("gemma:")
+        if is_openai:
+            client_obj = _get_openai_client()
+            target_model = active_model.split(":", 1)[1]
+        elif is_vllm:
+            client_obj = vllm_client
+            target_model = active_model.split(":", 1)[1]
+        else:
+            client_obj = ollama_client
+            target_model = active_model
         sys_msg = (
             "You are an executive aviation operations analyst. "
             "Given a user question and the exact SQL query result table, write a clear, concise, "
@@ -1084,18 +1434,19 @@ def _synthesize_sql_answer(question: str, df: pd.DataFrame, model_name: str = No
                 {"role": "user", "content": user_msg},
             ],
         }
-        if is_openai:
-            kwargs["max_tokens"] = 180
-        else:
+        if is_vllm:
+            kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+        elif not is_openai:
             kwargs["extra_body"] = {
                 "keep_alive": "30m",
                 "think": False,
-                "options": {"num_ctx": 2048, "num_predict": 180},
+                "options": {"num_ctx": 2048},
             }
         resp = client_obj.chat.completions.create(**kwargs)
         text = (resp.choices[0].message.content or "").strip()
+        usage = _extract_usage(resp)
         if text:
-            return text
+            return text, usage
     except Exception:
         pass
 
@@ -1110,10 +1461,10 @@ def _synthesize_sql_answer(question: str, df: pd.DataFrame, model_name: str = No
         return ", ".join(f"{_humanize_col(c)}: {_format_scalar(v)}" for c, v in zip(cols, row_vals))
 
     if n_rows == 1:
-        return f"The result is {fmt_row(df.iloc[0].tolist())}."
+        return f"The result is {fmt_row(df.iloc[0].tolist())}.", zero_usage
     parts = [fmt_row(row) for row in df.head(5).itertuples(index=False, name=None)]
     suffix = f", and {n_rows - 5} more" if n_rows > 5 else ""
-    return f"Found {n_rows} matching records: {'; '.join(parts)}{suffix}."
+    return f"Found {n_rows} matching records: {'; '.join(parts)}{suffix}.", zero_usage
 
 
 def _compute_relevant_ontology_ids(
@@ -1175,21 +1526,23 @@ def _verifier_ontology_rule_auditor(
     kg_node_ids: list[str],
     kg_facts: list[str],
     entities: list[str],
+    selected_rules: list[str] = None,
 ) -> dict:
     """Agent 1: Deterministic Ontology & KPI Rule Auditor (0ms)."""
     q_low = question.lower()
     issues = []
+    rules_set = set(selected_rules or [])
 
     if mode == "sql":
         sql_str = sql or ""
         sql_low = sql_str.lower()
-        if not any(w in q_low for w in ("cancel", "distort", "include cancelled")):
+        if "rule_kpi_cancelled" in rules_set and not any(w in q_low for w in ("cancel", "distort", "include cancelled")):
             if not re.search(r"cancelled\s*=\s*(?:0|false)", sql_low):
                 issues.append("Missing cancelled = 0 filter for active-flight KPI")
-        if any(w in q_low for w in ("faa", "officially delayed", "on-time", "on time")):
+        if "rule_faa_delay" in rules_set and any(w in q_low for w in ("faa", "officially delayed", "on-time", "on time")):
             if "15" not in sql_low:
                 issues.append("Missing FAA 15-minute threshold")
-        if any(w in q_low for w in ("percentage", "%")):
+        if "rule_sqlite_math" in rules_set and any(w in q_low for w in ("percentage", "%")):
             if not re.search(r"100\.0|cast\s*\([^)]+as\s+real\)", sql_low):
                 issues.append("Missing float percentage scaling (100.0 * ...)")
         if issues:
@@ -1239,8 +1592,9 @@ def _verifier_data_grounding(
     kg_facts: list[str],
     notes_slice: list[dict],
     verifier_model: str,
-) -> dict:
-    """Agent 2: Data Grounding Verifier using gemma4:e2b (think=False) or gpt-4.1-mini."""
+    sample_context: dict = None,
+) -> tuple[dict, dict]:
+    """Agent 2: Data Grounding Verifier with shared sample_context."""
     if mode == "sql":
         if res_df is not None and not res_df.empty:
             evidence = json.dumps(
@@ -1256,20 +1610,26 @@ def _verifier_data_grounding(
         notes_text = "\n".join(n.get("content", "") for n in notes_slice)
         evidence = f"KG Facts:\n{chr(10).join(kg_facts[:25])}\n\nOps Notes:\n{notes_text}"
 
+    ctx_str = json.dumps(sample_context or {}, default=str)[:1200]
     sys_p = (
         "You are Agent 2 (Data Grounding Verifier). Check if final_answer accurately reflects the raw evidence "
-        "with zero hallucinated numbers, IDs, or claims. Return ONLY valid JSON with keys:\n"
+        "and matches the column formats/bounds in sample_context with zero hallucinated numbers, IDs, or claims. "
+        "Return ONLY valid JSON with keys:\n"
         "- 'status': 'PASS' or 'WARN'\n"
         "- 'score': integer 0-100\n"
         "- 'detail': 1 short sentence\n"
         "- 'corrected_answer': null (or corrected string ONLY if status == 'WARN' and answer has a factual error)"
     )
-    usr_p = f"Question: {question}\nMode: {mode}\nFinal Answer: {final_answer}\n\nRaw Evidence:\n{evidence[:2500]}"
+    usr_p = (
+        f"Question: {question}\nMode: {mode}\nFinal Answer: {final_answer}\n\n"
+        f"Shared Sample Context (_column_profile + 3 rows):\n{ctx_str}\n\n"
+        f"Raw Evidence:\n{evidence[:2200]}"
+    )
     try:
-        out = _call_llm(sys_p, usr_p, model=verifier_model, num_predict=220)
-        status = "WARN" if str(out.get("status", "PASS")).upper() == "WARN" else "PASS"
-        score = int(out.get("score", 95 if status == "PASS" else 70))
+        out, usage = _call_llm_with_usage(sys_p, usr_p, model=verifier_model, num_predict=220)
+        score = int(out.get("score", 95 if str(out.get("status", "PASS")).upper() == "PASS" else 70))
         score = max(0, min(100, score))
+        status = "WARN" if (str(out.get("status", "PASS")).upper() == "WARN" or score < 70) else "PASS"
         detail = str(out.get("detail") or "Verified against retrieved data.").strip()
         corrected = out.get("corrected_answer")
         return {
@@ -1279,7 +1639,7 @@ def _verifier_data_grounding(
             "score": score,
             "detail": detail,
             "corrected_answer": str(corrected).strip() if isinstance(corrected, str) and corrected.strip() else None,
-        }
+        }, usage
     except Exception:
         return {
             "agent": "Data Grounding Verifier",
@@ -1288,7 +1648,7 @@ def _verifier_data_grounding(
             "score": 90,
             "detail": "Verified against retrieved data.",
             "corrected_answer": None,
-        }
+        }, {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
 
 
 def _verifier_logic_trap_critic(
@@ -1298,23 +1658,30 @@ def _verifier_logic_trap_critic(
     final_answer: str,
     ontology_text: str,
     verifier_model: str,
-) -> dict:
-    """Agent 3: Logic & Trap Critic using gemma4:e2b (think=False) or gpt-4.1-mini."""
+    sample_context: dict = None,
+) -> tuple[dict, dict]:
+    """Agent 3: Logic & Trap Critic with shared sample_context (_column_profile + 3 rows)."""
+    ctx_str = json.dumps(sample_context or {}, default=str)[:1800]
     sys_p = (
-        "You are Agent 3 (Logic & Trap Critic). Audit the SQL query (or KG causal answer) against the question "
-        "and ontology rules for semantic traps (e.g. cancelled delay distortion, dep_hour >= 20, "
-        "dep_delay_min > 60, weather_status != 'Normal', FAA > 15). Return ONLY valid JSON with keys:\n"
-        "- 'status': 'PASS' or 'WARN'\n"
-        "- 'score': integer 0-100\n"
-        "- 'detail': 1 short sentence"
+        "You are Agent 3 (Logic & Trap Critic). Audit the SQL query (or KG causal answer) against the question, "
+        "ontology rules, and shared sample_context (_column_profile + 3 sample rows). Check:\n"
+        "(a) date/time filter boundaries vs _column_profile (min/max, e.g. 'last week' must anchor to dataset max date if 'now' is outside [min, max]; NOTE: LIKE 'YYYY-MM-DD%' is the standard valid SQLite pattern for ISO timestamps like '2026-08-01T00:00:00'—never warn about using LIKE instead of '=' on date columns),\n"
+        "(b) categorical filter values vs top_values (exact casing/codes when filtering by a specific value; do NOT warn when grouping/ranking all values),\n"
+        "(c) correct aggregation/grouping/NULL handling,\n"
+        "(d) whether the SQL actually answers every part of the user's question.\n"
+        "Return ONLY valid JSON: {'status': 'PASS'|'WARN', 'score': int 0-100, 'detail': '1 short sentence'}"
     )
     artifact = f"SQL:\n{sql}" if mode == "sql" else f"KG Causal Answer:\n{final_answer}"
-    usr_p = f"Question: {question}\n{artifact}\n\nOntology & Rules:\n{ontology_text[:2000]}"
+    usr_p = (
+        f"Question: {question}\n{artifact}\n\n"
+        f"Shared Sample Context (_column_profile + 3 rows):\n{ctx_str}\n\n"
+        f"Ontology & Rules:\n{ontology_text[:1500]}"
+    )
     try:
-        out = _call_llm(sys_p, usr_p, model=verifier_model, num_predict=180)
-        status = "WARN" if str(out.get("status", "PASS")).upper() == "WARN" else "PASS"
-        score = int(out.get("score", 95 if status == "PASS" else 70))
+        out, usage = _call_llm_with_usage(sys_p, usr_p, model=verifier_model, num_predict=180)
+        score = int(out.get("score", 95 if str(out.get("status", "PASS")).upper() == "PASS" else 70))
         score = max(0, min(100, score))
+        status = "WARN" if (str(out.get("status", "PASS")).upper() == "WARN" or score < 70) else "PASS"
         detail = str(out.get("detail") or "Verified against retrieved data.").strip()
         return {
             "agent": "Logic & Trap Critic",
@@ -1322,7 +1689,7 @@ def _verifier_logic_trap_critic(
             "status": status,
             "score": score,
             "detail": detail,
-        }
+        }, usage
     except Exception:
         return {
             "agent": "Logic & Trap Critic",
@@ -1330,7 +1697,7 @@ def _verifier_logic_trap_critic(
             "status": "PASS",
             "score": 90,
             "detail": "Verified against retrieved data.",
-        }
+        }, {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
 
 
 def _run_verifier_swarm(
@@ -1345,26 +1712,28 @@ def _run_verifier_swarm(
     entities: list[str],
     ontology_text: str,
     target_model: str,
-) -> tuple[dict, str]:
-    """Run 3 specialist verifier agents in parallel and aggregate verification payload."""
-    verifier_model = "openai:gpt-4.1-mini" if target_model.startswith("openai:") else "gemma4:e2b"
+    selected_rules: list[str] = None,
+    sample_context: dict = None,
+) -> tuple[dict, str, dict]:
+    """Run 3 specialist verifier agents in parallel with shared sample_context."""
+    verifier_model = "openai:gpt-4.1-mini" if target_model.startswith("openai:") else f"gemma:{LOCAL_LLM_MODEL}"
 
     with ThreadPoolExecutor(max_workers=3) as pool:
         f1 = pool.submit(
             _verifier_ontology_rule_auditor,
-            question, mode, sql, final_answer, kg_node_ids, kg_facts, entities,
+            question, mode, sql, final_answer, kg_node_ids, kg_facts, entities, selected_rules,
         )
         f2 = pool.submit(
             _verifier_data_grounding,
-            question, mode, final_answer, res_df, kg_facts, notes_slice, verifier_model,
+            question, mode, final_answer, res_df, kg_facts, notes_slice, verifier_model, sample_context,
         )
         f3 = pool.submit(
             _verifier_logic_trap_critic,
-            question, mode, sql, final_answer, ontology_text, verifier_model,
+            question, mode, sql, final_answer, ontology_text, verifier_model, sample_context,
         )
         a1 = f1.result()
-        a2 = f2.result()
-        a3 = f3.result()
+        a2, u2 = f2.result()
+        a3, u3 = f3.result()
 
     updated_answer = final_answer
     corrected = a2.pop("corrected_answer", None)
@@ -1379,7 +1748,110 @@ def _run_verifier_swarm(
         "overall_status": overall_status,
         "accuracy_score": accuracy_score,
         "agents": agents,
-    }, updated_answer
+    }, updated_answer, _sum_usage(u2, u3)
+
+
+def _compute_column_profile(df: pd.DataFrame, cols: list) -> dict:
+    """Compute compact dynamic column profile (date min/max, number min/max, text distinct + top_values)."""
+    profile = {}
+    for c in cols:
+        s = df[c]
+        col_name = str(c)
+        if pd.api.types.is_datetime64_any_dtype(s):
+            non_null = s.dropna()
+            if not non_null.empty:
+                profile[col_name] = {
+                    "type": "date",
+                    "min": str(non_null.min())[:10],
+                    "max": str(non_null.max())[:10],
+                }
+                continue
+        elif s.dtype == object:
+            non_null_str = s.dropna().astype(str)
+            if not non_null_str.empty and "date" in col_name.lower():
+                parsed = pd.to_datetime(non_null_str.head(100), errors="coerce").dropna()
+                if len(parsed) >= max(1, min(3, len(non_null_str))):
+                    full_parsed = pd.to_datetime(non_null_str, errors="coerce").dropna()
+                    if not full_parsed.empty:
+                        profile[col_name] = {
+                            "type": "date",
+                            "min": full_parsed.min().strftime("%Y-%m-%d"),
+                            "max": full_parsed.max().strftime("%Y-%m-%d"),
+                        }
+                        continue
+        if pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s):
+            non_null = s.dropna()
+            if not non_null.empty:
+                profile[col_name] = {
+                    "type": "number",
+                    "min": _json_safe_value(non_null.min()),
+                    "max": _json_safe_value(non_null.max()),
+                }
+                continue
+        non_null_txt = s.dropna().astype(str)
+        top_vals = [v[:40] for v in non_null_txt.value_counts().head(6).index.tolist()]
+        profile[col_name] = {
+            "type": "text",
+            "distinct": int(non_null_txt.nunique()),
+            "top_values": top_vals,
+        }
+    return profile
+
+
+def _get_table_columns_and_samples(
+    selected_tables: list[str],
+    selected_cols_map: dict[str, list[str]],
+    dfs: dict = None,
+    db_path: str = DB_PATH,
+) -> dict:
+    """Build {table: {col: [sample1, sample2, sample3], '_column_profile': {...}}} for ONLY selected columns."""
+    sample_context = {}
+    conn = None
+    try:
+        if dfs is None:
+            conn = sqlite3.connect(db_path)
+        for t in selected_tables:
+            cols = selected_cols_map.get(t, [])
+            if dfs is not None and t in dfs:
+                full_df = dfs[t]
+                valid_cols = [c for c in cols if c in full_df.columns] or list(full_df.columns)
+                sub = full_df[valid_cols].head(3)
+            elif conn is not None:
+                sub_full = pd.read_sql_query(f'SELECT * FROM "{t}" LIMIT 3', conn)
+                valid_cols = [c for c in cols if c in sub_full.columns] or list(sub_full.columns)
+                col_sql = ", ".join(f'"{c}"' for c in valid_cols)
+                full_df = pd.read_sql_query(f'SELECT {col_sql} FROM "{t}"', conn)
+                sub = full_df.head(3)
+            else:
+                continue
+            sample_obj = {
+                str(c): [_json_safe_value(v) for v in sub[c].tolist()]
+                for c in sub.columns
+            }
+            sample_obj["_column_profile"] = _compute_column_profile(full_df, list(sub.columns))
+            sample_context[t] = sample_obj
+    finally:
+        if conn is not None:
+            conn.close()
+    return sample_context
+
+
+def _get_all_table_columns(records, dfs: dict = None, db_path: str = DB_PATH) -> dict[str, list[str]]:
+    """Return {table_name: [col1, col2, ...]} without reading full row data."""
+    if dfs is not None:
+        return {str(t): [str(c) for c in df.columns] for t, df in dfs.items()}
+    table_cols: dict[str, list[str]] = {}
+    try:
+        conn = sqlite3.connect(db_path)
+        for r in records:
+            if r[1] == "table":
+                tname = str(r[0])
+                info = pd.read_sql_query(f'PRAGMA table_info("{tname}")', conn)
+                table_cols[tname] = [str(c) for c in info["name"].tolist()]
+        conn.close()
+    except Exception:
+        pass
+    return table_cols
 
 
 def ask(
@@ -1390,14 +1862,136 @@ def ask(
     db_path: str = DB_PATH,
     verbose: bool = True,
     model: str = None,
+    dfs: dict = None,
 ) -> dict:
     target_model = model or LLM_MODEL
-    ontology_slice, notes_slice, kg_facts, kg_node_ids, entities = retrieve_context(
+    zero_usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+
+    vec_ontology, notes_slice, kg_facts, kg_node_ids, entities = retrieve_context(
         question, records, vectors, G
     )
+    table_cols_map = _get_all_table_columns(records, dfs=dfs, db_path=db_path)
+    all_tables_by_id = {r[0]: r for r in records if r[1] == "table"}
+    all_rules_by_id = {r[0]: r for r in records if r[1] == "rule"}
 
-    n_tables = sum(1 for item in ontology_slice if item["kind"] == "table")
-    n_rules = sum(1 for item in ontology_slice if item["kind"] == "rule")
+    # ---- STEP 1: Compact Ontology JSON Selection (NO sample rows) ----
+    catalog_tables = [
+        {
+            "table": tid,
+            "summary": rec[3].split("Columns:")[0].strip(),
+            "columns": table_cols_map.get(tid, []),
+        }
+        for tid, rec in all_tables_by_id.items()
+    ]
+    catalog_rules = [
+        {"id": rid, "label": rec[2], "rule": rec[3]}
+        for rid, rec in all_rules_by_id.items()
+    ]
+    step1_sys = (
+        "You are an Ontology Router. Given a compact JSON catalog of tables (with column names, no rows) "
+        "and domain rules, select ONLY the tables and rules needed to answer the question. "
+        "Return ONLY valid JSON: {\"tables\": [str], \"rules\": [str], \"mode\": \"sql\"|\"kg\"}. "
+        "Use 'kg' ONLY for multi-hop turnaround/root-cause questions needing ops_notes; use 'sql' for counts, averages, percentages, rankings, filtering, joins."
+    )
+    step1_usr = (
+        f"Question: {question}\n"
+        f"Entities detected: {entities}\n"
+        f"Tables: {json.dumps(catalog_tables)}\n"
+        f"Rules: {json.dumps(catalog_rules)}"
+    )
+    sel_usage = dict(zero_usage)
+    selected_tables = []
+    selected_rules = []
+    prelim_mode = "sql"
+    try:
+        sel_json, sel_usage = _call_llm_with_usage(step1_sys, step1_usr, model=target_model, num_predict=220)
+        selected_tables = [t for t in sel_json.get("tables", []) if t in all_tables_by_id]
+        selected_rules = [r for r in sel_json.get("rules", []) if r in all_rules_by_id]
+        if sel_json.get("mode") in ("sql", "kg"):
+            prelim_mode = sel_json["mode"]
+    except Exception:
+        pass
+
+    if not selected_tables:
+        selected_tables = [item["id"] for item in vec_ontology if item["kind"] == "table"][:3]
+    if not selected_rules and all_rules_by_id:
+        selected_rules = [item["id"] for item in vec_ontology if item["kind"] == "rule"][:3]
+
+    ontology_slice = [
+        {"id": tid, "kind": "table", "label": all_tables_by_id[tid][2], "content": all_tables_by_id[tid][3]}
+        for tid in selected_tables
+    ] + [
+        {"id": rid, "kind": "rule", "label": all_rules_by_id[rid][2], "content": all_rules_by_id[rid][3]}
+        for rid in selected_rules
+    ]
+
+    # ---- STEP 2: Internal KG Subgraph + Column Pruning (skip LLM if <= 12 cols total) ----
+    total_selected_cols = sum(len(table_cols_map.get(t, [])) for t in selected_tables)
+    col_usage = dict(zero_usage)
+    selected_cols_map = {t: list(table_cols_map.get(t, [])) for t in selected_tables}
+
+    if total_selected_cols > 12 and prelim_mode == "sql":
+        step2_sys = (
+            "You are a Column Pruner. Given the question and candidate tables with all their columns, "
+            "pick ONLY the column names needed to write the SQL query (include join/filter/group/select columns). "
+            "Return ONLY valid JSON: {\"columns\": {\"table_name\": [\"col1\", \"col2\"]}}."
+        )
+        step2_usr = (
+            f"Question: {question}\n"
+            f"Candidate Columns: {json.dumps(selected_cols_map)}"
+        )
+        try:
+            col_json, col_usage = _call_llm_with_usage(step2_sys, step2_usr, model=target_model, num_predict=260)
+            pruned = col_json.get("columns", {})
+            if isinstance(pruned, dict):
+                for t in selected_tables:
+                    cand = [c for c in pruned.get(t, []) if c in table_cols_map.get(t, [])]
+                    if cand:
+                        selected_cols_map[t] = cand
+        except Exception:
+            pass
+
+    # ---- STEP 3: Attach 3 Sample Rows for ONLY Selected Columns + Generate SQL/KG ----
+    sample_context = _get_table_columns_and_samples(
+        selected_tables, selected_cols_map, dfs=dfs, db_path=db_path
+    )
+    selected_rules_text = "\n".join(all_rules_by_id[r][3] for r in selected_rules) if selected_rules else "None"
+    notes_text = "\n".join(item["content"] for item in notes_slice) if notes_slice else "None"
+
+    system_prompt = (
+        "You are a Flight Ops & Enterprise Data Assistant using SQLite and a Knowledge Graph. "
+        "Return ONLY valid JSON with keys:\n"
+        "- 'mode': 'sql' (for counts, averages, percentages, rankings, joins, filtering) "
+        "or 'kg' (for root-cause / multi-hop turnaround chain + unstructured ops_notes reasoning).\n"
+        "- 'sql': a SINGLE valid SQLite SELECT query if mode == 'sql', else null (NEVER return multiple semicolon-separated queries; use CTEs or UNION ALL if combining results).\n"
+        "- 'answer': concise direct answer if mode == 'kg', else null. "
+        "When mode == 'kg' for a root-cause question, trace the full causal chain from the earliest upstream event/ops_note through each flight leg (with delay mins) to the final outcome.\n"
+        "If a question asks how something distorts a metric, include both the active-only and all-flights metrics in the SQL.\n"
+        "Apply ALL date/time/category filters mentioned in the question using the exact format shown in the 3-row sample "
+        "(e.g., if a date column sample is '2026-08-01T00:00:00', filter with LIKE '2026-08-01%'). "
+        "Use '_column_profile' for each table (date min/max bounds for relative time queries like 'last week'/'latest', "
+        "exact 'top_values' casing/codes for text filters, and numeric min/max). "
+        "If today's date (`date('now')`) is outside `[min, max]`, anchor relative windows to the dataset's latest date "
+        "`date((SELECT MAX(col) FROM tbl), '-6 days')` (never hardcode unrelated months or return NULL from `date('now')`).\n"
+        "Strictly obey ALL Ontology & KPI Rules (especially cancelled = 0, FAA > 15 / <= 15, and 100.0 * ... for percentages)."
+    )
+    user_prompt = f"""Question: {question}
+
+--- SELECTED TABLES & 3 SAMPLE ROWS (PRUNED COLUMNS) ---
+{json.dumps(sample_context, default=str)}
+
+--- SELECTED RULES ---
+{selected_rules_text}
+
+--- RETRIEVED OPS NOTES ---
+{notes_text if (prelim_mode == "kg" or "ops_notes" in selected_tables) else "None"}
+
+--- RELEVANT KG SUBGRAPH ---
+{chr(10).join(kg_facts) if kg_facts else "None"}
+"""
+    plan, gen_usage = _call_llm_with_usage(system_prompt, user_prompt, model=target_model, num_predict=400)
+    is_sql_mode = plan.get("mode") == "sql" and bool(plan.get("sql"))
+
     agent_steps = [
         {
             "step": "Entity & Intent Extraction",
@@ -1408,49 +2002,22 @@ def ask(
             ),
         },
         {
-            "step": "Stratified Ontology & Rule Retrieval",
+            "step": "Progressive Ontology Selection",
             "detail": (
-                f"Retrieved {n_tables} table(s), {n_rules} KPI/domain rule(s), "
-                f"and {len(notes_slice)} ops note(s) via {EMBED_MODEL}."
+                f"Selected {len(selected_tables)} table(s) ({', '.join(selected_tables)}) and "
+                f"{len(selected_rules)} rule(s) from compact catalog."
             ),
         },
         {
-            "step": "KG Multi-Hop Traversal",
+            "step": "KG Traversal & Column Pruning",
             "detail": (
-                f"Traversed {len(kg_node_ids)} KG node(s) and {len(kg_facts)} fact(s) across turnaround & ops-note edges."
-                if kg_facts
-                else "No KG multi-hop subgraph required for this query."
+                f"Pruned to {sum(len(v) for v in selected_cols_map.values())} column(s) "
+                + (f"(skipped LLM call, <=12 cols)" if total_selected_cols <= 12 else f"(from {total_selected_cols} cols)")
+                + (f"; traversed {len(kg_node_ids)} KG node(s)." if kg_facts else ".")
             ),
         },
     ]
 
-    ontology_text = "\n".join(item["content"] for item in ontology_slice)
-    notes_text = "\n".join(item["content"] for item in notes_slice) if notes_slice else "None"
-
-    system_prompt = (
-        "You are a Flight Ops Data Assistant using SQLite and a Knowledge Graph. "
-        "Return ONLY valid JSON with keys:\n"
-        "- 'mode': 'sql' (for counts, averages, percentages, rankings, joins, filtering) "
-        "or 'kg' (for root-cause / multi-hop turnaround chain + unstructured ops_notes reasoning).\n"
-        "- 'sql': valid SQLite SELECT query if mode == 'sql', else null.\n"
-        "- 'answer': concise direct answer if mode == 'kg', else null. "
-        "When mode == 'kg' for a root-cause question, trace the full causal chain from the earliest upstream event/ops_note through each flight leg (with delay mins) to the final outcome.\n"
-        "If a question asks how something distorts a metric, include both the active-only and all-flights metrics in the SQL.\n"
-        "Strictly obey ALL Ontology & KPI Rules (especially cancelled = 0, FAA > 15 / <= 15, and 100.0 * ... for percentages)."
-    )
-    user_prompt = f"""Question: {question}
-
---- RETRIEVED ONTOLOGY & RULES ---
-{ontology_text}
-
---- RETRIEVED OPS NOTES ---
-{notes_text}
-
---- RELEVANT KG SUBGRAPH ---
-{chr(10).join(kg_facts) if kg_facts else "None"}
-"""
-    plan = _call_llm(system_prompt, user_prompt, model=target_model)
-    is_sql_mode = plan.get("mode") == "sql" and bool(plan.get("sql"))
     result = {
         "question": question,
         "mode": plan.get("mode"),
@@ -1463,6 +2030,7 @@ def ask(
         "retrieved_ontology": ontology_slice,
         "relevant_ontology_ids": [],
         "retrieved_notes": notes_slice,
+        "sample_context": sample_context,
         "kg_facts": kg_facts,
         "highlighted_nodes": [e for e in entities if G.has_node(e)] if is_sql_mode else list(kg_node_ids),
     }
@@ -1470,14 +2038,37 @@ def ask(
     if verbose:
         print(f"\nQ: {question}")
 
+    synth_usage = dict(zero_usage)
     if plan.get("mode") == "sql" and plan.get("sql"):
         sql = plan["sql"]
         retried = False
         for attempt in range(2):
             try:
                 conn = sqlite3.connect(db_path)
-                res_df = pd.read_sql_query(sql, conn)
+                stmts = [s.strip() for s in sql.split(";") if s.strip()]
+                if len(stmts) <= 1:
+                    res_df = pd.read_sql_query(stmts[0] if stmts else sql, conn)
+                else:
+                    frames = []
+                    for idx_s, stmt in enumerate(stmts, start=1):
+                        sub_df = pd.read_sql_query(stmt, conn)
+                        sub_df.insert(0, "result_part", f"Part {idx_s}")
+                        frames.append(sub_df)
+                    res_df = pd.concat(frames, ignore_index=True)
                 conn.close()
+                # Auto-repair once if aggregate returned only NULL (e.g. date('now') missed historical _date_ranges)
+                if attempt == 0 and (res_df.empty or res_df.isna().all().all()):
+                    retried = True
+                    retry_prompt = (
+                        f"{user_prompt}\n\nPrevious SQL returned empty/NULL rows: {sql}\n"
+                        "Check `_date_ranges` and filter conditions (for relative phrases like 'last week' on historical data, "
+                        "anchor to `SELECT MAX(date_col)` instead of `date('now')`). Fix the SQL and return valid JSON."
+                    )
+                    plan, retry_usage = _call_llm_with_usage(system_prompt, retry_prompt, model=target_model)
+                    gen_usage = _sum_usage(gen_usage, retry_usage)
+                    sql = plan.get("sql") or sql
+                    continue
+
                 result["sql"] = sql
                 result["df"] = res_df
                 for col in res_df.columns:
@@ -1489,22 +2080,22 @@ def ask(
                                 if val in (ndata.get("name"), ndata.get("flight_no"), ndata.get("city")) and nid not in result["highlighted_nodes"]:
                                     result["highlighted_nodes"].append(nid)
 
-                final_ans = _synthesize_sql_answer(question, res_df, model_name=target_model)
+                final_ans, synth_usage = _synthesize_sql_answer(question, res_df, model_name=target_model)
                 result["final_answer"] = final_ans
                 if not result["answer"]:
                     result["answer"] = final_ans
 
                 agent_steps.append({
-                    "step": "SQL / KG Execution",
+                    "step": "3-Sample Context & SQL/KG Generation",
                     "detail": (
-                        f"Executed SQLite query via {target_model}"
+                        f"Generated & executed SQLite query via {target_model}"
                         + (" (after 1 retry)" if retried else "")
                         + f": {len(res_df)} row(s) returned."
                     ),
                 })
                 agent_steps.append({
-                    "step": "Answer Synthesis",
-                    "detail": f"Synthesized executive response from {len(res_df)} SQL result row(s).",
+                    "step": "Execution & Answer Synthesis",
+                    "detail": f"Synthesized concise executive response from {len(res_df)} SQL result row(s).",
                 })
 
                 if verbose:
@@ -1519,17 +2110,18 @@ def ask(
                         f"{user_prompt}\n\nPrevious SQL failed with SQLite error: {exc}\n"
                         f"Failed SQL: {sql}\nFix the SQL and return valid JSON."
                     )
-                    plan = _call_llm(system_prompt, retry_prompt, model=target_model)
+                    plan, retry_usage = _call_llm_with_usage(system_prompt, retry_prompt, model=target_model, num_predict=400)
+                    gen_usage = _sum_usage(gen_usage, retry_usage)
                     sql = plan.get("sql") or sql
                 else:
                     result["error"] = str(exc)
                     result["final_answer"] = f"SQL execution error: {exc}"
                     agent_steps.append({
-                        "step": "SQL / KG Execution",
+                        "step": "3-Sample Context & SQL/KG Generation",
                         "detail": f"SQLite query failed after retry: {exc}",
                     })
                     agent_steps.append({
-                        "step": "Answer Synthesis",
+                        "step": "Execution & Answer Synthesis",
                         "detail": "Returned SQL error diagnostics.",
                     })
                     if verbose:
@@ -1539,11 +2131,11 @@ def ask(
         result["answer"] = kg_ans
         result["final_answer"] = kg_ans
         agent_steps.append({
-            "step": "SQL / KG Execution",
+            "step": "3-Sample Context & SQL/KG Generation",
             "detail": f"Reasoned over {len(kg_facts)} KG fact(s) and {len(notes_slice)} ops note(s) via {target_model}.",
         })
         agent_steps.append({
-            "step": "Answer Synthesis",
+            "step": "Execution & Answer Synthesis",
             "detail": "Synthesized causal-chain executive response from KG reasoning.",
         })
         if verbose:
@@ -1558,7 +2150,7 @@ def ask(
         ontology_slice,
     )
 
-    verification, verified_answer = _run_verifier_swarm(
+    verification, verified_answer, verifier_usage = _run_verifier_swarm(
         question=question,
         mode=result.get("mode") or "",
         sql=result.get("sql") or "",
@@ -1568,9 +2160,112 @@ def ask(
         kg_facts=kg_facts,
         notes_slice=notes_slice,
         entities=entities,
-        ontology_text=ontology_text,
+        ontology_text=selected_rules_text,
         target_model=target_model,
+        selected_rules=selected_rules,
+        sample_context=sample_context,
     )
+
+    # ---- Closed-Loop Agentic Reflection (max 1 cycle when WARN or score < 85) ----
+    needs_reflection = any(a["status"] == "WARN" or a["score"] < 85 for a in verification["agents"])
+    if needs_reflection:
+        critic_feedback = "\n".join(
+            f"- {a['agent']} ({a['status']}, {a['score']}%): {a['detail']}"
+            for a in verification["agents"]
+        )
+        orig_score = verification["accuracy_score"]
+        orig_had_issue = bool(result.get("error")) or (
+            result.get("mode") == "sql" and (result.get("df") is None or result["df"].empty)
+        )
+        reflected_ok = False
+        refl_sql = result.get("sql") or ""
+        refl_df = result.get("df")
+        refl_answer = verified_answer
+        refl_rel_ids = result["relevant_ontology_ids"]
+
+        try:
+            if result.get("mode") == "sql":
+                prev_preview = (
+                    refl_df.head(5).to_string(index=False)
+                    if refl_df is not None and not refl_df.empty
+                    else (f"Error: {result.get('error')}" if result.get("error") else "(0 rows)")
+                )
+                refl_prompt = (
+                    f"{user_prompt}\n\n--- PREVIOUS ATTEMPT ---\nSQL: {refl_sql}\nResult:\n{prev_preview}\n\n"
+                    f"--- VERIFIER CRITIC FEEDBACK ---\n{critic_feedback}\n\n"
+                    "Fix the SQL query to address all critic feedback and return ONLY valid JSON: {\"mode\": \"sql\", \"sql\": \"...\"}."
+                )
+                refl_plan, refl_gen_usage = _call_llm_with_usage(
+                    system_prompt, refl_prompt, model=target_model, num_predict=400
+                )
+                gen_usage = _sum_usage(gen_usage, refl_gen_usage)
+                cand_sql = refl_plan.get("sql")
+                if cand_sql:
+                    conn = sqlite3.connect(db_path)
+                    cand_df = pd.read_sql_query(cand_sql, conn)
+                    conn.close()
+                    refl_sql = cand_sql
+                    refl_df = cand_df
+                    refl_answer, refl_synth_usage = _synthesize_sql_answer(question, cand_df, model_name=target_model)
+                    synth_usage = _sum_usage(synth_usage, refl_synth_usage)
+                    refl_rel_ids = _compute_relevant_ontology_ids(
+                        question, "sql", refl_sql, result.get("highlighted_nodes") or [], G, ontology_slice
+                    )
+                    reflected_ok = True
+            else:
+                refl_prompt = (
+                    f"{user_prompt}\n\n--- PREVIOUS KG ANSWER ---\n{verified_answer}\n\n"
+                    f"--- VERIFIER CRITIC FEEDBACK ---\n{critic_feedback}\n\n"
+                    "Refine the KG answer to address all critic feedback and return ONLY valid JSON: {\"mode\": \"kg\", \"answer\": \"...\"}."
+                )
+                refl_plan, refl_gen_usage = _call_llm_with_usage(
+                    system_prompt, refl_prompt, model=target_model, num_predict=400
+                )
+                gen_usage = _sum_usage(gen_usage, refl_gen_usage)
+                cand_ans = (refl_plan.get("answer") or "").strip()
+                if cand_ans:
+                    refl_answer = cand_ans
+                    reflected_ok = True
+        except Exception:
+            reflected_ok = False
+
+        if reflected_ok:
+            refl_ver, refl_ver_ans, refl_ver_usage = _run_verifier_swarm(
+                question=question,
+                mode=result.get("mode") or "",
+                sql=refl_sql,
+                final_answer=refl_answer,
+                res_df=refl_df,
+                kg_node_ids=kg_node_ids,
+                kg_facts=kg_facts,
+                notes_slice=notes_slice,
+                entities=entities,
+                ontology_text=selected_rules_text,
+                target_model=target_model,
+                selected_rules=selected_rules,
+                sample_context=sample_context,
+            )
+            verifier_usage = _sum_usage(verifier_usage, refl_ver_usage)
+            if refl_ver["accuracy_score"] >= orig_score or orig_had_issue:
+                result["sql"] = refl_sql
+                result["df"] = refl_df
+                result["relevant_ontology_ids"] = refl_rel_ids
+                verified_answer = refl_ver_ans
+                verification = refl_ver
+                result["error"] = None
+                agent_steps.append({
+                    "step": "Agentic Reflection & Self-Correction",
+                    "detail": (
+                        f"Triggered by verifier feedback (initial {orig_score}%); "
+                        f"re-verified at {verification['accuracy_score']}% ({verification['overall_status']})."
+                    ),
+                })
+            else:
+                agent_steps.append({
+                    "step": "Agentic Reflection & Self-Correction",
+                    "detail": f"Evaluated reflection ({refl_ver['accuracy_score']}%); retained higher-scoring initial answer ({orig_score}%).",
+                })
+
     result["final_answer"] = verified_answer
     if result.get("mode") != "sql":
         result["answer"] = verified_answer
@@ -1582,6 +2277,20 @@ def ask(
             f"across 3 parallel agents."
         ),
     })
+
+    total_usage = _sum_usage(sel_usage, col_usage, gen_usage, synth_usage, verifier_usage)
+    result["token_usage"] = {
+        "ontology_selection": sel_usage,
+        "column_selection": col_usage,
+        "sql_or_kg_generation": gen_usage,
+        "answer_synthesis": synth_usage,
+        "verifier_swarm": verifier_usage,
+        "total": total_usage,
+    }
+    print(
+        f"[QUERY] model={target_model} mode={result['mode']} "
+        f"tokens(in={total_usage['input_tokens']}, out={total_usage['output_tokens']}, total={total_usage['total_tokens']})"
+    )
     return result
 
 
