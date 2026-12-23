@@ -4,10 +4,13 @@ import shutil
 import importlib.util
 from typing import Optional
 import pandas as pd
-from fastapi import FastAPI, File, UploadFile, HTTPException
+from fastapi import FastAPI, File, UploadFile, HTTPException, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+
+from mcp_db_server import EMBEDDED_MCP_SERVER, McpClientManager, get_internal_mcp_auth_header
+import nlp_db_onboarding as mcp_db
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 UPLOAD_DIR = os.path.join(BASE_DIR, "uploads")
@@ -83,6 +86,9 @@ def _refresh_state(sources, use_agents: bool = False, saved_custom_ontology=None
     return ingestion_report
 
 
+mcp_db.bind_ontology_runtime(STATE, engine)
+
+
 @app.on_event("startup")
 def startup_event():
     if os.path.exists(STATE_FILE):
@@ -100,7 +106,10 @@ def startup_event():
                 return
         except Exception:
             pass
-    _refresh_state(STATE["excel_path"])
+    if STATE["excel_path"] and os.path.exists(STATE["excel_path"]):
+        _refresh_state(STATE["excel_path"])
+    else:
+        print(f"[Startup] Default workbook not found ({STATE['excel_path']}); starting with empty state ready for MCP Database or Upload.")
 
 
 class AskRequest(BaseModel):
@@ -259,6 +268,8 @@ def get_ontology_graph():
 
 @app.get("/api/graph/kg")
 def get_kg_graph():
+    if STATE["G"] is None:
+        return {"nodes": [], "links": []}
     return engine.export_kg_graph(STATE["G"])
 
 
@@ -318,6 +329,84 @@ def update_ontology_and_kg(req: Optional[UpdateRequest] = None):
         "kg": engine.export_kg_graph(STATE["G"]),
         "ingestion_report": ingestion_report,
     }
+
+
+class McpDbChatRequest(BaseModel):
+    message: str
+    draftId: Optional[str] = None
+    draftConnection: Optional[dict] = None
+    connectedIntegrationId: Optional[str] = None
+    history: Optional[list[dict]] = None
+
+
+class McpDbOntologyRequest(BaseModel):
+    integrationId: str
+    tableNames: Optional[list[str]] = None
+
+
+@app.get("/api/mcp")
+def mcp_discovery():
+    return {
+        "protocolVersion": "2024-11-05",
+        "serverInfo": {"name": "Ontology-Embedded-MCP-Server", "version": "1.0.0"},
+        "tools": EMBEDDED_MCP_SERVER.list_tools(),
+    }
+
+
+@app.post("/api/mcp")
+async def mcp_rpc_endpoint(request: Request):
+    payload = await request.json()
+    auth = request.headers.get("authorization") or request.headers.get("Authorization")
+    return EMBEDDED_MCP_SERVER.handle_jsonrpc(payload, auth)
+
+
+@app.get("/api/mcp/db/catalog")
+def get_mcp_db_catalog():
+    return {
+        "databases": mcp_db.SUPPORTED_MCP_DATABASES,
+        "greeting": mcp_db.get_available_mcp_databases_prompt(),
+    }
+
+
+@app.post("/api/mcp/db/chat")
+def mcp_db_chat(req: McpDbChatRequest):
+    try:
+        return mcp_db.handle_nlp_db_turn(
+            message=req.message,
+            draft_id=req.draftId,
+            draft_connection=req.draftConnection,
+            connected_integration_id=req.connectedIntegrationId,
+            history=req.history,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/mcp/db/ontology")
+def mcp_db_build_ontology(req: McpDbOntologyRequest):
+    try:
+        manager = McpClientManager.get_instance(EMBEDDED_MCP_SERVER)
+        if not any(t["serverId"] == req.integrationId for t in manager.list_all_available_tools()):
+            manager.register_server(
+                req.integrationId,
+                f"DB MCP ({req.integrationId})",
+                "/api/mcp",
+                get_internal_mcp_auth_header(),
+            )
+        res = manager.execute_tool(
+            req.integrationId,
+            "mcp_db_build_ontology",
+            {"integrationId": req.integrationId, "tableNames": req.tableNames},
+        )
+        text = "\n".join(c.get("text", "") for c in res.get("content", []))
+        if res.get("isError"):
+            raise RuntimeError(text)
+        import json as _json
+        result = _json.loads(text)
+        result["state"] = _state_payload()
+        return result
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 if __name__ == "__main__":

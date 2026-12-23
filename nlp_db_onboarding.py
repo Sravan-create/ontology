@@ -1,0 +1,900 @@
+"""
+NLP-driven MCP Database Onboarding, Permission Discovery, Unified DBA Operations,
+and Automatic Ontology & Knowledge Graph Generation for Ontology Studio.
+"""
+
+import json
+import os
+import re
+import time
+import uuid
+from typing import Any, Callable, Optional
+from urllib.parse import urlparse, unquote
+
+import pandas as pd
+
+from mcp_db_server import (
+    EMBEDDED_MCP_SERVER,
+    McpClientManager,
+    McpToolDef,
+    get_internal_mcp_auth_header,
+)
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CONNECTIONS_FILE = os.path.join(BASE_DIR, "mcp_db_connections.json")
+
+SUPPORTED_MCP_DATABASES: list[dict[str, Any]] = [
+    {
+        "id": "postgresql",
+        "name": "PostgreSQL",
+        "shortLabel": "Postgres",
+        "defaultPort": 5432,
+        "requiredFields": ["host", "database", "username", "password"],
+        "examplePrompt": "Connect to PostgreSQL at localhost port 5432 database postgres as user postgres with password ...",
+    },
+    {
+        "id": "mssql",
+        "name": "Microsoft SQL Server",
+        "shortLabel": "MSSQL",
+        "defaultPort": 1433,
+        "requiredFields": ["host", "database", "username", "password"],
+        "examplePrompt": "Connect to MSSQL at localhost port 1433 database master as user sa with password ...",
+    },
+    {
+        "id": "mysql",
+        "name": "MySQL / MariaDB",
+        "shortLabel": "MySQL",
+        "defaultPort": 3306,
+        "requiredFields": ["host", "database", "username", "password"],
+        "examplePrompt": "Connect to MySQL at localhost port 3306 database orders_db as user root with password ...",
+    },
+    {
+        "id": "oracle",
+        "name": "Oracle Database",
+        "shortLabel": "Oracle",
+        "defaultPort": 1521,
+        "requiredFields": ["host", "database", "username", "password"],
+        "examplePrompt": "Connect to Oracle at localhost port 1521 database ORCLPDB1 as user system with password ...",
+    },
+    # Future database integrations:
+    # mongodb, snowflake, bigquery, sqlite
+]
+
+_DRAFTS: dict[str, tuple[dict[str, Any], float]] = {}
+_DRAFT_TTL_SEC = 15 * 60
+_STATE_REF: Optional[dict[str, Any]] = None
+_ENGINE_REF: Any = None
+
+
+def bind_ontology_runtime(state_ref: dict[str, Any], engine_mod: Any) -> None:
+    """Bind server.py STATE and demo_engine so MCP tools can rebuild Ontology & KG."""
+    global _STATE_REF, _ENGINE_REF
+    _STATE_REF = state_ref
+    _ENGINE_REF = engine_mod
+
+
+def get_available_mcp_databases_prompt() -> str:
+    lines = [
+        f"{i + 1}. **{d['name']}** (`{d['shortLabel']}`)"
+        for i, d in enumerate(SUPPORTED_MCP_DATABASES)
+    ]
+    return (
+        "Here are the available databases you can connect via MCP:\n"
+        + "\n".join(lines)
+        + "\n\nWhich database would you like to connect? Describe your connection details in natural language, "
+        + "perform DBA operations, and click **Build Ontology & KG** to generate an ontology from your database."
+    )
+
+
+def mask_sensitive_input(raw: str) -> str:
+    if not raw:
+        return ""
+    masked = re.sub(r"([a-zA-Z+]+://[^:\s/@]+:)([^@\s]+)(@)", r"\1••••••\3", raw)
+    masked = re.sub(
+        r"\b(password|passwd|pwd|secret|token|auth\s*header)\b(\s+(?:(?:is|=|:)\s*)?|\s*[=:]\s*)([\"']?)([^\s,;'\"]+)\3",
+        r"\1\2\3••••••\3",
+        masked,
+        flags=re.IGNORECASE,
+    )
+    return masked
+
+
+def _load_saved_connections() -> dict[str, dict[str, Any]]:
+    if not os.path.exists(CONNECTIONS_FILE):
+        return {}
+    try:
+        with open(CONNECTIONS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_connection(integration_id: str, record: dict[str, Any]) -> None:
+    all_conns = _load_saved_connections()
+    all_conns[integration_id] = record
+    with open(CONNECTIONS_FILE, "w", encoding="utf-8") as f:
+        json.dump(all_conns, f, indent=2)
+
+
+def _call_llm(system_prompt: str, user_prompt: str, temperature: float = 0.0) -> str:
+    """Use Gemini (GEMINI_API_KEY / GOOGLE_API_KEY) first, falling back to engine's LLM (OpenAI / Ollama)."""
+    gemini_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+    if gemini_key:
+        try:
+            from google import genai
+            from google.genai import types
+
+            client = genai.Client(api_key=gemini_key)
+            resp = client.models.generate_content(
+                model=os.getenv("NLP_DB_EXTRACTION_MODEL", "gemini-2.5-flash"),
+                contents=user_prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_prompt,
+                    temperature=temperature,
+                ),
+            )
+            if resp and getattr(resp, "text", None):
+                return resp.text.strip()
+        except Exception:
+            pass
+
+    if _ENGINE_REF is not None:
+        try:
+            return _ENGINE_REF.chat_completion(
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                temperature=temperature,
+            )
+        except Exception:
+            pass
+    return ""
+
+
+def _parse_uri(text: str) -> dict[str, Any]:
+    m = re.search(
+        r"\b(?:postgres(?:ql)?|mysql|mssql|sqlserver|oracle):\/\/[^\s\"'`]+",
+        text,
+        re.IGNORECASE,
+    )
+    if not m:
+        return {}
+    uri = m.group(0)
+    try:
+        parsed = urlparse(uri)
+        proto = (parsed.scheme or "").lower()
+        engine = (
+            "postgresql" if proto in ("postgres", "postgresql")
+            else "mysql" if proto == "mysql"
+            else "mssql" if proto in ("mssql", "sqlserver")
+            else "oracle" if proto == "oracle"
+            else None
+        )
+        if not engine:
+            return {}
+        return {
+            "engine": engine,
+            "connectionUri": uri,
+            "host": parsed.hostname,
+            "port": parsed.port,
+            "database": unquote(parsed.path.lstrip("/")) or None,
+            "username": unquote(parsed.username) if parsed.username else None,
+            "password": unquote(parsed.password) if parsed.password else None,
+        }
+    except Exception:
+        return {}
+
+
+def _extract_deterministic_fields(text: str) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    lower = text.lower()
+    if re.search(r"\b(postgres|postgresql|pg)\b", lower):
+        out["engine"] = "postgresql"
+    elif re.search(r"\b(mysql|mariadb)\b", lower):
+        out["engine"] = "mysql"
+    elif re.search(r"\b(mssql|sql\s*server)\b", lower):
+        out["engine"] = "mssql"
+    elif re.search(r"\boracle\b", lower):
+        out["engine"] = "oracle"
+
+    host_match = re.search(
+        r"(?:\b(?:at|on|host|hostname|server)\b\s*(?:is|=|:)?\s*)([a-zA-Z0-9.-]+(?:\.[a-zA-Z0-9.-]+)+|localhost|\d{1,3}(?:\.\d{1,3}){3})(?::(\d{2,5}))?",
+        text,
+        re.IGNORECASE,
+    )
+    if host_match:
+        out["host"] = host_match.group(1)
+        if host_match.group(2):
+            out["port"] = int(host_match.group(2))
+
+    port_match = re.search(r"\bport\b\s*(?:is|=|:)?\s*(\d{2,5})\b", text, re.IGNORECASE)
+    if port_match and "port" not in out:
+        out["port"] = int(port_match.group(1))
+
+    db_match = re.search(
+        r"\b(?:database|dbname|db)\b\s*(?:is|=|:)?\s*[\"']?([a-zA-Z0-9_.-]+)[\"']?",
+        text,
+        re.IGNORECASE,
+    )
+    if db_match and not re.match(r"^(is|at|on|port|user|as)$", db_match.group(1), re.I):
+        out["database"] = db_match.group(1)
+
+    user_match = re.search(
+        r"\b(?:username|user)\b\s*(?:is|=|:)?\s*[\"']?([a-zA-Z0-9_@.-]+)[\"']?",
+        text,
+        re.IGNORECASE,
+    )
+    if user_match and not re.match(r"^(is|with|password|pwd)$", user_match.group(1), re.I):
+        out["username"] = user_match.group(1)
+
+    pass_match = re.search(
+        r"\b(?:password|passwd|pwd)\b\s*(?:is|=|:)?\s*[\"']?([^\s,;'\"]+)[\"']?",
+        text,
+        re.IGNORECASE,
+    )
+    if pass_match and not re.match(r"^\.{2,}$", pass_match.group(1)):
+        out["password"] = pass_match.group(1)
+
+    mcp_match = re.search(r"\bhttps?://[^\s\"'`]+", text, re.IGNORECASE)
+    if mcp_match:
+        out["mcpEndpointUrl"] = mcp_match.group(0)
+
+    return out
+
+
+def extract_nlp_db_connection(
+    message: str,
+    draft_connection: Optional[dict[str, Any]] = None,
+    history: Optional[list[dict[str, str]]] = None,
+) -> dict[str, Any]:
+    uri_parsed = _parse_uri(message)
+    det = _extract_deterministic_fields(message)
+
+    if (
+        draft_connection
+        and len(draft_connection.get("missingFields") or []) == 1
+        and not uri_parsed
+        and "mcpEndpointUrl" not in det
+    ):
+        only_missing = draft_connection["missingFields"][0]
+        trimmed = message.strip()
+        if trimmed and len(trimmed) < 120 and not re.search(r"\s{2,}", trimmed) and not re.match(r"^\.{2,}$", trimmed):
+            det.setdefault(only_missing, trimmed)
+
+    llm_parsed: dict[str, Any] = {}
+    sanitized_draft = (
+        {**draft_connection, "password": "***" if draft_connection.get("password") else None}
+        if draft_connection
+        else None
+    )
+    llm_raw = _call_llm(
+        system_prompt=(
+            "Extract database connection details from natural language. Return ONLY valid JSON with keys: "
+            "engine ('postgresql'|'mssql'|'mysql'|'oracle'|null), host, port (int|null), database, username, password, ssl (bool|null), mcpEndpointUrl."
+        ),
+        user_prompt=json.dumps(
+            {
+                "previousDraft": sanitized_draft,
+                "recentHistory": (history or [])[-6:],
+                "userMessage": message,
+            }
+        ),
+        temperature=0.0,
+    )
+    jm = re.search(r"\{[\s\S]*\}", llm_raw or "")
+    if jm:
+        try:
+            parsed = json.loads(jm.group(0))
+            llm_parsed = {k: v for k, v in parsed.items() if v not in (None, "", "***")}
+            if llm_parsed.get("password") and re.match(r"^\.{2,}$", str(llm_parsed["password"])):
+                llm_parsed.pop("password", None)
+        except Exception:
+            pass
+
+    merged = dict(draft_connection or {})
+    for src in (det, llm_parsed, uri_parsed):
+        for k, v in src.items():
+            if v not in (None, ""):
+                if k == "password" and re.match(r"^•+$", str(v)):
+                    continue
+                merged[k] = v
+
+    if merged.get("engine") and not merged.get("port"):
+        cat = next((d for d in SUPPORTED_MCP_DATABASES if d["id"] == merged["engine"]), None)
+        if cat:
+            merged["port"] = cat["defaultPort"]
+
+    missing: list[str] = []
+    if not merged.get("engine"):
+        missing = ["engine"]
+    elif not merged.get("mcpEndpointUrl"):
+        cat = next((d for d in SUPPORTED_MCP_DATABASES if d["id"] == merged["engine"]), None)
+        for f in (cat["requiredFields"] if cat else ["host", "database", "username", "password"]):
+            if not merged.get(f):
+                missing.append(f)
+
+    merged["missingFields"] = missing
+    return merged
+
+
+def _build_clarification(conn: dict[str, Any], missing: list[str]) -> str:
+    if not conn.get("engine"):
+        return "Which database would you like to connect to (PostgreSQL, MSSQL, MySQL, or Oracle)?"
+    cat = next((d for d in SUPPORTED_MCP_DATABASES if d["id"] == conn["engine"]), None)
+    label = cat["name"] if cat else conn["engine"]
+    captured = []
+    if conn.get("host"):
+        captured.append(f"host ({conn['host']})")
+    if conn.get("database"):
+        captured.append(f"database ({conn['database']})")
+    if conn.get("username"):
+        captured.append(f"user ({conn['username']})")
+    intro = f"I've got your {label} {', '.join(captured)}. " if captured else f"Got it — {label}! "
+    if len(missing) == 1:
+        return f"{intro}Looks like you missed entering the **{missing[0]}** — could you provide that so I can connect to {label}?"
+    return f"{intro}To finish connecting, please share: **{', '.join(missing)}**."
+
+
+def _classify_access_level(privileges: list[str], is_superuser: bool) -> str:
+    if is_superuser:
+        return "admin"
+    upper = {p.upper() for p in privileges}
+    if upper & {"ALL", "ALL PRIVILEGES", "CONTROL", "ALTER", "DROP", "CREATE"}:
+        return "admin"
+    if upper & {"INSERT", "UPDATE", "DELETE"}:
+        return "read-write"
+    if upper & {"SELECT", "USAGE", "REFERENCES"}:
+        return "read-only"
+    return "unknown"
+
+
+# ── Unified Dialect Drivers & Permission Inspection ──────────────────────────
+
+def _open_pg(conn: dict[str, Any]):
+    try:
+        import psycopg
+        return psycopg.connect(
+            host=conn.get("host", "localhost"),
+            port=int(conn.get("port") or 5432),
+            dbname=conn.get("database", "postgres"),
+            user=conn.get("username", "postgres"),
+            password=conn.get("password", ""),
+            connect_timeout=10,
+            autocommit=True,
+        ), "psycopg"
+    except ImportError:
+        import psycopg2
+        c = psycopg2.connect(
+            host=conn.get("host", "localhost"),
+            port=int(conn.get("port") or 5432),
+            dbname=conn.get("database", "postgres"),
+            user=conn.get("username", "postgres"),
+            password=conn.get("password", ""),
+            connect_timeout=10,
+        )
+        c.autocommit = True
+        return c, "psycopg2"
+
+
+def _open_mssql(conn: dict[str, Any]):
+    import pymssql
+    return pymssql.connect(
+        server=conn.get("host", "localhost"),
+        port=int(conn.get("port") or 1433),
+        database=conn.get("database", "master"),
+        user=conn.get("username", "sa"),
+        password=conn.get("password", ""),
+        login_timeout=15,
+        timeout=45,
+        autocommit=True,
+    )
+
+
+def _open_mysql(conn: dict[str, Any]):
+    import pymysql
+    return pymysql.connect(
+        host=conn.get("host", "localhost"),
+        port=int(conn.get("port") or 3306),
+        database=conn.get("database", ""),
+        user=conn.get("username", "root"),
+        password=conn.get("password", ""),
+        connect_timeout=10,
+        autocommit=True,
+        cursorclass=pymysql.cursors.DictCursor,
+    )
+
+
+def _open_oracle(conn: dict[str, Any]):
+    import oracledb
+    return oracledb.connect(
+        user=conn.get("username", ""),
+        password=conn.get("password", ""),
+        dsn=f"{conn.get('host', 'localhost')}:{int(conn.get('port') or 1521)}/{conn.get('database', 'ORCL')}",
+    )
+
+
+def run_db_permission_inspection(conn: dict[str, Any]) -> dict[str, Any]:
+    engine = conn.get("engine")
+    if engine == "postgresql":
+        c, _ = _open_pg(conn)
+        try:
+            cur = c.cursor()
+            cur.execute("SELECT current_user, current_database(), rolsuper, rolcreaterole, rolcreatedb FROM pg_roles WHERE rolname = current_user LIMIT 1")
+            row = cur.fetchone() or (conn.get("username"), conn.get("database"), False, False, False)
+            is_super = bool(row[2])
+            roles = [r for r, flag in [("SUPERUSER", is_super), ("CREATEROLE", row[3]), ("CREATEDB", row[4])] if flag]
+            cur.execute("SELECT DISTINCT privilege_type FROM information_schema.role_table_grants WHERE grantee = current_user OR grantee = 'PUBLIC' ORDER BY privilege_type")
+            privs = [str(r[0]).upper() for r in cur.fetchall()]
+            if is_super and "ALL PRIVILEGES" not in privs:
+                privs.insert(0, "ALL PRIVILEGES")
+            cur.execute("SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT LIKE 'pg_%' AND schema_name <> 'information_schema' ORDER BY schema_name LIMIT 20")
+            schemas = [str(r[0]) for r in cur.fetchall()]
+            cur.execute("SELECT table_schema || '.' || table_name FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', 'information_schema') ORDER BY table_schema, table_name LIMIT 15")
+            tables = [str(r[0]) for r in cur.fetchall()]
+            db_name = str(row[1] or conn.get("database"))
+            user_name = str(row[0] or conn.get("username"))
+        finally:
+            c.close()
+    elif engine == "mssql":
+        c = _open_mssql(conn)
+        try:
+            cur = c.cursor()
+            cur.execute("SELECT SYSTEM_USER AS current_login_user, DB_NAME() AS current_db, IS_SRVROLEMEMBER('sysadmin'), IS_MEMBER('db_owner')")
+            row = cur.fetchone() or (conn.get("username"), conn.get("database"), 0, 0)
+            is_super = bool(row[2] or row[3])
+            roles = [r for r, flag in [("sysadmin", row[2]), ("db_owner", row[3])] if flag]
+            cur.execute("SELECT DISTINCT permission_name FROM fn_my_permissions(NULL, 'DATABASE') ORDER BY permission_name")
+            privs = [str(r[0]).upper() for r in cur.fetchall()]
+            cur.execute("SELECT TOP 15 TABLE_SCHEMA + '.' + TABLE_NAME FROM INFORMATION_SCHEMA.TABLES ORDER BY TABLE_SCHEMA, TABLE_NAME")
+            tables = [str(r[0]) for r in cur.fetchall()]
+            schemas = []
+            db_name = str(row[1] or conn.get("database"))
+            user_name = str(row[0] or conn.get("username"))
+        finally:
+            c.close()
+    elif engine == "mysql":
+        c = _open_mysql(conn)
+        try:
+            cur = c.cursor()
+            cur.execute("SELECT CURRENT_USER() AS u, DATABASE() AS d")
+            id_row = cur.fetchone() or {}
+            cur.execute("SHOW GRANTS FOR CURRENT_USER()")
+            privs_set: set[str] = set()
+            for gr in cur.fetchall():
+                text = str(list(gr.values())[0]).upper()
+                for kw in ("ALL PRIVILEGES", "SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP", "SUPER"):
+                    if kw in text:
+                        privs_set.add(kw)
+            privs = sorted(privs_set)
+            is_super = "ALL PRIVILEGES" in privs_set or "SUPER" in privs_set
+            roles = ["ALL PRIVILEGES"] if is_super else []
+            cur.execute("SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.tables WHERE table_schema = DATABASE() ORDER BY table_name LIMIT 15")
+            tables = [f"{r['TABLE_SCHEMA']}.{r['TABLE_NAME']}" for r in cur.fetchall()]
+            db_name = str(id_row.get("d") or conn.get("database"))
+            user_name = str(id_row.get("u") or conn.get("username"))
+            schemas = [db_name] if db_name else []
+        finally:
+            c.close()
+    elif engine == "oracle":
+        c = _open_oracle(conn)
+        try:
+            cur = c.cursor()
+            cur.execute("SELECT USER, SYS_CONTEXT('USERENV', 'DB_NAME') FROM DUAL")
+            row = cur.fetchone() or (conn.get("username"), conn.get("database"))
+            cur.execute("SELECT GRANTED_ROLE FROM USER_ROLE_PRIVS ORDER BY GRANTED_ROLE")
+            roles = [str(r[0]) for r in cur.fetchall()]
+            is_super = "DBA" in roles or "SYSDBA" in roles
+            cur.execute("SELECT PRIVILEGE FROM USER_SYS_PRIVS ORDER BY PRIVILEGE")
+            privs = [str(r[0]).upper() for r in cur.fetchall()]
+            if is_super and "ALL PRIVILEGES" not in privs:
+                privs.insert(0, "ALL PRIVILEGES")
+            cur.execute("SELECT TABLE_NAME FROM USER_TABLES ORDER BY TABLE_NAME FETCH FIRST 15 ROWS ONLY")
+            user_name = str(row[0] or conn.get("username"))
+            db_name = str(row[1] or conn.get("database"))
+            tables = [f"{user_name}.{r[0]}" for r in cur.fetchall()]
+            schemas = [user_name]
+        finally:
+            c.close()
+    else:
+        raise RuntimeError(f"Unsupported engine '{engine}'.")
+
+    access_level = _classify_access_level(privs, is_super)
+    summary = (
+        f"Connected successfully to **{db_name}** ({str(engine).upper()}).\n\n"
+        f"**Access Level:** {access_level}\n"
+        f"**Database Permissions:** {', '.join(privs) if privs else 'Verified connection'}"
+    )
+    return {
+        "connected": True,
+        "engine": engine,
+        "databaseName": db_name,
+        "host": conn.get("host"),
+        "port": conn.get("port"),
+        "username": user_name,
+        "viaMcp": True,
+        "mcpToolsDiscovered": ["mcp_db_inspect_permissions", "mcp_db_query_integration", "mcp_db_build_ontology"],
+        "accessLevel": access_level,
+        "isSuperuser": is_super,
+        "privileges": privs,
+        "roles": roles,
+        "accessibleSchemas": schemas,
+        "accessibleTablesSample": tables,
+        "summaryText": summary,
+    }
+
+
+def _execute_sql_for_integration(saved: dict[str, Any], question: str, history: list[dict[str, str]]) -> str:
+    engine = saved["engine"]
+    db_name = saved.get("database") or saved.get("name") or engine
+    access_level = saved.get("accessLevel", "admin")
+    is_ro = access_level == "read-only"
+
+    if engine == "postgresql":
+        c, _ = _open_pg(saved)
+        dialect_label = "PostgreSQL"
+        schema_sql = "SELECT table_schema, table_name, column_name, data_type FROM information_schema.columns WHERE table_schema NOT IN ('pg_catalog', 'information_schema') ORDER BY table_schema, table_name, ordinal_position LIMIT 150"
+    elif engine == "mssql":
+        c = _open_mssql(saved)
+        dialect_label = "Microsoft SQL Server (T-SQL)"
+        schema_sql = "SELECT TOP 150 TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION"
+    elif engine == "mysql":
+        c = _open_mysql(saved)
+        dialect_label = "MySQL"
+        schema_sql = "SELECT table_schema, table_name, column_name, data_type FROM information_schema.columns WHERE table_schema = DATABASE() ORDER BY table_name, ordinal_position LIMIT 150"
+    elif engine == "oracle":
+        c = _open_oracle(saved)
+        dialect_label = "Oracle Database"
+        schema_sql = "SELECT OWNER, TABLE_NAME, COLUMN_NAME, DATA_TYPE FROM ALL_TAB_COLUMNS WHERE OWNER = USER ORDER BY TABLE_NAME, COLUMN_ID FETCH FIRST 150 ROWS ONLY"
+    else:
+        return f"Unsupported engine '{engine}'."
+
+    try:
+        cur = c.cursor()
+        cur.execute(schema_sql)
+        raw_cols = cur.fetchall()
+        schema_lines = []
+        for r in raw_cols[:80]:
+            vals = list(r.values()) if isinstance(r, dict) else list(r)
+            schema_lines.append(f"{vals[0]}.{vals[1]}.{vals[2]} ({vals[3]})")
+
+        plan_raw = _call_llm(
+            system_prompt=(
+                f"You are a {dialect_label} Database Administrator assistant for \"{db_name}\".\n"
+                f"Access level: {access_level}.\n"
+                + ("READ-ONLY: only generate SELECT queries.\n" if is_ro else "Full admin/write permissions: you can perform ANY DDL, DML, DCL, or SELECT operation.\n")
+                + 'Return ONLY valid JSON: {"action":"execute","statements":["..."]} OR {"action":"clarify","message":"..."}.\n'
+                + (f'IMPORTANT: Double-quote mixed-case identifiers like "{db_name}".\n' if engine == "postgresql" else "")
+                + "Available columns:\n" + "\n".join(schema_lines)
+            ),
+            user_prompt=json.dumps({"recentHistory": history[-6:], "userRequest": question}),
+            temperature=0.0,
+        )
+        jm = re.search(r"\{[\s\S]*\}", plan_raw or "")
+        plan = json.loads(jm.group(0)) if jm else {}
+        if plan.get("action") == "clarify" and plan.get("message"):
+            return str(plan["message"])
+
+        stmts = [str(s).strip().rstrip(";") for s in (plan.get("statements") or []) if str(s).strip()]
+        if not stmts and plan.get("sql"):
+            stmts = [str(plan["sql"]).strip().rstrip(";")]
+
+        last_rows: list[dict[str, Any]] = []
+        total_affected = 0
+        has_upper_pg = engine == "postgresql" and bool(re.search(r"[A-Z]", db_name))
+        unquoted_db = re.compile(rf'(?<!")\b{re.escape(db_name)}\b(?!")', re.I) if has_upper_pg else None
+
+        for stmt in stmts:
+            if is_ro and not re.match(r"^(SELECT|WITH|SHOW|EXPLAIN)\b", stmt, re.I):
+                return f"Your user on **{db_name}** only has **read-only** permissions."
+            if unquoted_db:
+                stmt = unquoted_db.sub(f'"{db_name}"', stmt)
+            cur.execute(stmt)
+            if cur.description:
+                cols = [d[0] for d in cur.description]
+                fetched = cur.fetchmany(40)
+                last_rows = [
+                    r if isinstance(r, dict) else dict(zip(cols, r))
+                    for r in fetched
+                ]
+            elif getattr(cur, "rowcount", None) and cur.rowcount > 0:
+                total_affected += cur.rowcount
+
+        payload = last_rows if last_rows else [{"status": "executed", "statementsExecuted": len(stmts), "rowsAffected": total_affected}]
+        conv = _call_llm(
+            system_prompt=(
+                f"You are a helpful database assistant for \"{db_name}\". Answer conversationally in clear sentences and bullet points (no raw pipe tables, no plaintext passwords)."
+            ),
+            user_prompt=json.dumps({"question": mask_sensitive_input(question), "results": payload}, default=str),
+            temperature=0.2,
+        )
+        return conv or json.dumps(payload, indent=2, default=str)
+    except Exception as exc:
+        return f"I ran into a database error while executing that operation: {exc}"
+    finally:
+        c.close()
+
+
+def build_ontology_from_connected_db(integration_id: str, table_names: Optional[list[str]] = None) -> dict[str, Any]:
+    """Load tables from the connected database via MCP and rebuild the live Ontology & Knowledge Graph."""
+    if _STATE_REF is None or _ENGINE_REF is None:
+        raise RuntimeError("Ontology runtime is not bound.")
+
+    saved = _load_saved_connections().get(integration_id)
+    if not saved:
+        raise RuntimeError(f"Saved connection '{integration_id}' not found.")
+
+    engine = saved["engine"]
+    dfs: dict[str, pd.DataFrame] = {}
+
+    if engine == "postgresql":
+        c, _ = _open_pg(saved)
+        list_sql = "SELECT table_schema, table_name FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', 'information_schema') AND table_type = 'BASE TABLE' ORDER BY table_schema, table_name LIMIT 20"
+        quote = lambda s: f'"{s}"'
+    elif engine == "mssql":
+        c = _open_mssql(saved)
+        list_sql = "SELECT TOP 20 TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_SCHEMA, TABLE_NAME"
+        quote = lambda s: f"[{s}]"
+    elif engine == "mysql":
+        c = _open_mysql(saved)
+        list_sql = "SELECT table_schema, table_name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE' ORDER BY table_name LIMIT 20"
+        quote = lambda s: f"`{s}`"
+    elif engine == "oracle":
+        c = _open_oracle(saved)
+        list_sql = "SELECT USER, TABLE_NAME FROM USER_TABLES ORDER BY TABLE_NAME FETCH FIRST 20 ROWS ONLY"
+        quote = lambda s: f'"{s}"'
+    else:
+        raise RuntimeError(f"Unsupported engine '{engine}'.")
+
+    try:
+        cur = c.cursor()
+        cur.execute(list_sql)
+        tbl_rows = cur.fetchall()
+        for r in tbl_rows:
+            vals = list(r.values()) if isinstance(r, dict) else list(r)
+            schema_n, tbl_n = str(vals[0]), str(vals[1])
+            full_name = f"{schema_n}.{tbl_n}" if schema_n else tbl_n
+            if table_names and tbl_n not in table_names and full_name not in table_names:
+                continue
+            select_sql = (
+                f"SELECT TOP 500 * FROM {quote(schema_n)}.{quote(tbl_n)}"
+                if engine == "mssql"
+                else f"SELECT * FROM {quote(schema_n)}.{quote(tbl_n)} FETCH FIRST 500 ROWS ONLY"
+                if engine == "oracle"
+                else f"SELECT * FROM {quote(schema_n)}.{quote(tbl_n)} LIMIT 500"
+            )
+            try:
+                cur.execute(select_sql)
+                cols = [d[0] for d in (cur.description or [])]
+                data = cur.fetchall()
+                if cols:
+                    df_rows = [list(x.values()) if isinstance(x, dict) else list(x) for x in data]
+                    dfs[tbl_n] = pd.DataFrame(df_rows, columns=cols)
+            except Exception:
+                continue
+    finally:
+        c.close()
+
+    if not dfs:
+        raise RuntimeError("No readable tables found in the connected database to build an ontology.")
+
+    try:
+        postgres_ddl, schema_summary, table_meta, preview_payload = _ENGINE_REF._profile_schema_and_ddl(dfs)
+        storage_backend = _ENGINE_REF._load_storage_backend(dfs, _ENGINE_REF.DB_PATH, postgres_ddl)
+        records, custom_ontology, ont_report = _ENGINE_REF._subagent_ontology_builder(
+            dfs, schema_summary, table_meta, postgres_ddl, preview_payload
+        )
+        G, kg_report = _ENGINE_REF._subagent_kg_builder(dfs, schema_summary, preview_payload)
+        vectors = _ENGINE_REF.embed_texts([r[3] for r in records])
+    except Exception as agent_exc:
+        print(f"[MCP Ontology] Agentic builder fallback ({agent_exc}); building deterministic Ontology & KG from DB schema/rows.")
+        import networkx as nx
+        import numpy as np
+
+        storage_backend = f"mcp:{engine}"
+        custom_ontology = []
+        records = []
+        G = nx.DiGraph()
+        db_node_id = f"db:{saved.get('database') or engine}"
+        G.add_node(db_node_id, type="Entity", label=str(saved.get("database") or engine))
+
+        for tbl_name, df in dfs.items():
+            tbl_node_id = f"table:{tbl_name}"
+            G.add_node(tbl_node_id, type="Table", label=tbl_name, rows=int(len(df)))
+            G.add_edge(db_node_id, tbl_node_id, relation="HAS_TABLE")
+            cols_str = ", ".join(f"{c} ({df[c].dtype})" for c in df.columns[:12])
+            custom_ontology.append({
+                "id": tbl_name,
+                "name": tbl_name,
+                "type": "Table",
+                "description": f"Database table {tbl_name} ({len(df)} rows). Columns: {cols_str}",
+                "columns": [str(c) for c in df.columns],
+            })
+            records.append((tbl_name, "Table", tbl_name, f"{tbl_name}: {cols_str}"))
+
+            # Add sample entity nodes from first 20 rows (first non-null text/id column)
+            for idx, row in df.head(20).iterrows():
+                row_label = str(row.iloc[0]) if len(row) > 0 else f"row_{idx}"
+                row_id = f"{tbl_name}:{row_label}:{idx}"
+                G.add_node(row_id, type="Entity", label=row_label[:40], table=tbl_name)
+                G.add_edge(tbl_node_id, row_id, relation="CONTAINS_ROW")
+
+        vectors = np.zeros((len(records), 768), dtype=np.float64)
+
+    _STATE_REF["excel_path"] = f"mcp://{integration_id}"
+    _STATE_REF["dfs"] = dfs
+    _STATE_REF["records"] = records
+    _STATE_REF["vectors"] = vectors
+    _STATE_REF["G"] = G
+    _STATE_REF["custom_ontology"] = custom_ontology
+
+    return {
+        "status": "updated",
+        "tables_loaded": {k: int(len(v)) for k, v in dfs.items()},
+        "kg_nodes": int(G.number_of_nodes()),
+        "kg_edges": int(G.number_of_edges()),
+        "storage_backend": storage_backend,
+        "ontology": _ENGINE_REF.export_ontology_graph(dfs, custom_ontology=custom_ontology),
+        "kg": _ENGINE_REF.export_kg_graph(G),
+        "summary": f"Built Ontology & Knowledge Graph from **{len(dfs)}** database tables ({G.number_of_nodes()} KG nodes, {G.number_of_edges()} KG edges).",
+    }
+
+
+# ── Register MCP Tools on Embedded MCP Server ────────────────────────────────
+
+EMBEDDED_MCP_SERVER.register_tool(
+    McpToolDef(
+        name="mcp_db_inspect_permissions",
+        description="Connects to PostgreSQL, MSSQL, MySQL, or Oracle and inspects effective user permissions.",
+        input_schema={"type": "object", "properties": {"connection": {"type": "object"}}, "required": ["connection"]},
+        is_mutative=False,
+        handler=lambda args: {"content": [{"type": "text", "text": json.dumps(run_db_permission_inspection(args["connection"]))}], "isError": False},
+    )
+)
+
+EMBEDDED_MCP_SERVER.register_tool(
+    McpToolDef(
+        name="mcp_db_query_integration",
+        description="Executes DBA operations and natural-language queries on a connected database.",
+        input_schema={"type": "object", "properties": {"integrationId": {"type": "string"}, "question": {"type": "string"}, "history": {"type": "array"}}, "required": ["integrationId", "question"]},
+        is_mutative=True,
+        handler=lambda args: {
+            "content": [{"type": "text", "text": _execute_sql_for_integration(_load_saved_connections()[args["integrationId"]], args["question"], args.get("history") or [])}],
+            "isError": False,
+        },
+    )
+)
+
+EMBEDDED_MCP_SERVER.register_tool(
+    McpToolDef(
+        name="mcp_db_build_ontology",
+        description="Profiles tables from the connected database and builds the Ontology & Knowledge Graph.",
+        input_schema={"type": "object", "properties": {"integrationId": {"type": "string"}, "tableNames": {"type": "array"}}, "required": ["integrationId"]},
+        is_mutative=True,
+        handler=lambda args: {"content": [{"type": "text", "text": json.dumps(build_ontology_from_connected_db(args["integrationId"], args.get("tableNames")))}], "isError": False},
+    )
+)
+
+
+def handle_nlp_db_turn(
+    message: str,
+    draft_id: Optional[str] = None,
+    draft_connection: Optional[dict[str, Any]] = None,
+    connected_integration_id: Optional[str] = None,
+    history: Optional[list[dict[str, str]]] = None,
+) -> dict[str, Any]:
+    masked_msg = mask_sensitive_input(message)
+    manager = McpClientManager.get_instance(EMBEDDED_MCP_SERVER)
+
+    is_new_conn = bool(_parse_uri(message)) or bool(
+        re.search(r"\bconnect\s+(?:to\s+)?(?:postgres|postgresql|pg|mysql|mariadb|mssql|sql\s*server|oracle)\b", message, re.I)
+    )
+
+    # Follow-up on connected DB via McpClientManager
+    if connected_integration_id and not is_new_conn:
+        if not any(t["serverId"] == connected_integration_id for t in manager.list_all_available_tools()):
+            manager.register_server(connected_integration_id, f"DB MCP ({connected_integration_id})", "/api/mcp", get_internal_mcp_auth_header())
+
+        # If user asks to create/build ontology from this DB data
+        if re.search(r"\b(create|build|generate|update)\b.*\bontology\b", message, re.I):
+            res = manager.execute_tool(connected_integration_id, "mcp_db_build_ontology", {"integrationId": connected_integration_id})
+            text = "\n".join(c.get("text", "") for c in res.get("content", []))
+            if res.get("isError"):
+                raise RuntimeError(text)
+            ont_res = json.loads(text)
+            return {
+                "status": "connected",
+                "assistantMessage": ont_res["summary"],
+                "maskedUserMessage": masked_msg,
+                "integrationId": connected_integration_id,
+                "ontologyBuilt": True,
+                "ontologyResult": ont_res,
+            }
+
+        res = manager.execute_tool(
+            connected_integration_id,
+            "mcp_db_query_integration",
+            {"integrationId": connected_integration_id, "question": message, "history": history or []},
+        )
+        text = "\n".join(c.get("text", "") for c in res.get("content", []))
+        if res.get("isError"):
+            raise RuntimeError(text)
+        return {
+            "status": "connected",
+            "assistantMessage": text,
+            "maskedUserMessage": masked_msg,
+            "integrationId": connected_integration_id,
+        }
+
+    # Onboarding / extraction turn
+    base_draft = None
+    if draft_id and draft_id in _DRAFTS:
+        conn_d, exp = _DRAFTS[draft_id]
+        if time.time() < exp:
+            base_draft = conn_d
+        else:
+            _DRAFTS.pop(draft_id, None)
+    if base_draft is None:
+        base_draft = draft_connection
+
+    extracted = extract_nlp_db_connection(message, base_draft, history)
+    missing = extracted.get("missingFields") or []
+    if missing:
+        next_id = draft_id or f"draft_{uuid.uuid4().hex[:10]}"
+        _DRAFTS[next_id] = (extracted, time.time() + _DRAFT_TTL_SEC)
+        return {
+            "status": "needs_info",
+            "draftId": next_id,
+            "assistantMessage": _build_clarification(extracted, missing),
+            "maskedUserMessage": masked_msg,
+            "extractedConnection": {**extracted, "password": "••••••" if extracted.get("password") else None},
+            "missingFields": missing,
+        }
+
+    engine = extracted["engine"]
+    slug = re.sub(r"[^a-z0-9]+", "_", (extracted.get("database") or extracted.get("host") or engine).lower()).strip("_")[:32]
+    integration_id = f"mcp_db_{engine}_{slug or 'default'}"
+
+    reg = manager.register_server(
+        server_id=integration_id,
+        name=f"{engine.upper()} ({extracted.get('database')})",
+        endpoint_url=extracted.get("mcpEndpointUrl") or "/api/mcp",
+        auth_header=get_internal_mcp_auth_header(),
+    )
+    if not reg.get("success"):
+        raise RuntimeError(reg.get("error") or "Failed to register MCP server")
+
+    res = manager.execute_tool(integration_id, "mcp_db_inspect_permissions", {"connection": extracted})
+    text = "\n".join(c.get("text", "") for c in res.get("content", []))
+    if res.get("isError"):
+        raise RuntimeError(text)
+
+    report = json.loads(text)
+    if draft_id:
+        _DRAFTS.pop(draft_id, None)
+
+    _save_connection(
+        integration_id,
+        {
+            "id": integration_id,
+            "name": f"{engine.upper()} — {report['databaseName']}",
+            "engine": engine,
+            "host": extracted.get("host"),
+            "port": extracted.get("port"),
+            "database": report["databaseName"],
+            "username": extracted.get("username"),
+            "password": extracted.get("password"),
+            "accessLevel": report["accessLevel"],
+            "privileges": report["privileges"],
+        },
+    )
+
+    return {
+        "status": "connected",
+        "assistantMessage": report["summaryText"],
+        "maskedUserMessage": masked_msg,
+        "extractedConnection": {**extracted, "password": "••••••" if extracted.get("password") else None},
+        "integrationId": integration_id,
+        "permissionReport": report,
+    }
