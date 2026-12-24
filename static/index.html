@@ -1189,31 +1189,31 @@
 
   <script>
     const NODE_COLORS = {
-      Table: "#2563eb",
-      Concept: "#0d9488",
-      Rule: "#d97706",
-      Flight: "#2563eb",
-      Airline: "#059669",
-      Airport: "#4f46e5",
-      Aircraft: "#ea580c",
-      AircraftType: "#ea580c",
-      Stand: "#0891b2",
-      Runway: "#7c3aed",
-      Department: "#16a34a",
-      Category: "#db2777",
-      Status: "#ca8a04",
-      OpsNote: "#e11d48",
-      Entity: "#64748b",
+      Table: "#1e3a8a",
+      Concept: "#065f46",
+      Rule: "#92400e",
+      Flight: "#1e3a8a",
+      Airline: "#065f46",
+      Airport: "#312e81",
+      Aircraft: "#9a3412",
+      AircraftType: "#9a3412",
+      Stand: "#155e75",
+      Runway: "#4c1d95",
+      Department: "#14532d",
+      Category: "#831843",
+      Status: "#713f12",
+      OpsNote: "#881337",
+      Entity: "#334155",
     };
 
     const DYNAMIC_PALETTE = [
-      "#0284c7", "#0d9488", "#7c3aed", "#db2777",
-      "#ea580c", "#16a34a", "#ca8a04", "#4f46e5",
-      "#e11d48", "#0891b2",
+      "#1e3a8a", "#065f46", "#4c1d95", "#831843",
+      "#9a3412", "#14532d", "#713f12", "#312e81",
+      "#881337", "#155e75",
     ];
 
     function getNodeColor(type) {
-      if (!type) return "#64748b";
+      if (!type) return "#334155";
       if (NODE_COLORS[type]) return NODE_COLORS[type];
       let hash = 0;
       for (let i = 0; i < type.length; i++) {
@@ -1339,7 +1339,7 @@
       const isDimmed = hasHighlight && !isHighlighted;
 
       const baseColor = getNodeColor(node.type);
-      const sphereColor = isDimmed ? "#e2e8f0" : (isFocus ? "#2563eb" : baseColor);
+      const sphereColor = isDimmed ? "#e2e8f0" : (isFocus ? "#1e3a8a" : baseColor);
       const opacity = isDimmed ? 0.05 : 1.0;
 
       let radius = 4.2;
@@ -1420,21 +1420,22 @@
           .nodeThreeObjectExtend(false)
           .nodeThreeObject((n) => buildNodeObject(n))
           .linkLabel((l) => l.rel || "")
+          .linkOpacity(0.82)
           .linkColor((l) => {
             const [s, t] = getLinkEndpoints(l);
             const hasHighlight = highlightedSet.size > 0;
             if (hasHighlight) {
               if (highlightedSet.has(s) && highlightedSet.has(t)) {
-                if (l.rel === "PREV_FLIGHT") return "#e11d48";
-                if (l.rel === "GOVERNS") return "#f59e0b";
-                return "#2563eb";
+                if (l.rel === "PREV_FLIGHT") return "#881337";
+                if (l.rel === "GOVERNS") return "#78350f";
+                return "#0f172a";
               }
-              return "rgba(148, 163, 184, 0.04)";
+              return "rgba(100, 116, 139, 0.08)";
             }
-            if (l.rel === "PREV_FLIGHT") return "#e11d48";
-            if (l.rel === "GOVERNS") return "#d97706";
-            if (l.rel === "HAS_NOTE") return "#f43f5e";
-            return "rgba(37, 99, 235, 0.38)";
+            if (l.rel === "PREV_FLIGHT") return "#881337";
+            if (l.rel === "GOVERNS") return "#78350f";
+            if (l.rel === "HAS_NOTE") return "#9f1239";
+            return "#1e293b";
           })
           .linkWidth((l) => {
             const [s, t] = getLinkEndpoints(l);
@@ -1489,7 +1490,7 @@
               const isHighlighted = highlightedSet.has(node.id);
               const isDimmed = hasHighlight && !isHighlighted;
               const baseColor = getNodeColor(node.type);
-              const color = isDimmed ? "#e2e8f0" : (isFocus ? "#2563eb" : baseColor);
+              const color = isDimmed ? "#e2e8f0" : (isFocus ? "#1e3a8a" : baseColor);
               const r = isDimmed ? 3.5 : (isFocus ? 7.5 : (isHighlighted ? 6.5 : 5.5));
 
               ctx.save();
@@ -1523,11 +1524,16 @@
             .linkColor((l) => {
               const [s, t] = getLinkEndpoints(l);
               if (highlightedSet.size > 0) {
-                return (highlightedSet.has(s) && highlightedSet.has(t)) ? "#2563eb" : "rgba(148, 163, 184, 0.08)";
+                if (highlightedSet.has(s) && highlightedSet.has(t)) {
+                  if (l.rel === "PREV_FLIGHT") return "#881337";
+                  if (l.rel === "GOVERNS") return "#78350f";
+                  return "#0f172a";
+                }
+                return "rgba(100, 116, 139, 0.08)";
               }
-              if (l.rel === "PREV_FLIGHT") return "#e11d48";
-              if (l.rel === "GOVERNS") return "#d97706";
-              return "rgba(37, 99, 235, 0.35)";
+              if (l.rel === "PREV_FLIGHT") return "#881337";
+              if (l.rel === "GOVERNS") return "#78350f";
+              return "rgba(15, 23, 42, 0.78)";
             })
             .linkWidth((l) => {
               const [s, t] = getLinkEndpoints(l);
