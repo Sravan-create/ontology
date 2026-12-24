@@ -235,16 +235,21 @@ def ask_question(req: AskRequest):
             detail=f"Unsupported model '{target_model}'. Allowed: {list(engine.ALLOWED_MODELS)}",
         )
 
-    res = engine.ask(
-        q,
-        STATE["records"],
-        STATE["vectors"],
-        STATE["G"],
-        db_path=engine.DB_PATH,
-        verbose=False,
-        model=target_model,
-        dfs=STATE["dfs"],
-    )
+    try:
+        res = engine.ask(
+            q,
+            STATE["records"],
+            STATE["vectors"],
+            STATE["G"],
+            db_path=engine.DB_PATH,
+            verbose=False,
+            model=target_model,
+            dfs=STATE["dfs"],
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
 
     columns = []
     rows = []
@@ -253,10 +258,20 @@ def ask_question(req: AskRequest):
         columns = [str(c) for c in df.columns]
         rows = _serialize_df_rows(df)
 
+    excel_src = str(STATE.get("excel_path") or "")
+    is_db_source = excel_src.startswith("mcp://")
+    db_engine = None
+    if is_db_source:
+        integ_id = excel_src.split("mcp://", 1)[1]
+        saved_conn = mcp_db._load_saved_connections().get(integ_id, {})
+        db_engine = saved_conn.get("engine") or "postgresql"
+
     return {
         "question": res["question"],
         "mode": res["mode"],
         "model": res.get("model", engine.LLM_MODEL),
+        "source_type": "db" if is_db_source else "file",
+        "db_engine": db_engine,
         "sql": res["sql"],
         "columns": columns,
         "rows": rows,
@@ -330,12 +345,13 @@ def update_ontology_and_kg(req: Optional[UpdateRequest] = None):
     else:
         target_paths = list(STATE.get("source_paths") or [STATE["excel_path"]])
 
-    for p in target_paths:
-        if not os.path.exists(p):
-            raise HTTPException(status_code=404, detail=f"Workbook/CSV not found: {p}")
-
-    ingestion_report = _refresh_state(target_paths, use_agents=True)
-    STATE["pending_upload_paths"] = []
+    try:
+        ingestion_report = _refresh_state(target_path, use_agents=True)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+    STATE["pending_upload_path"] = None
     return {
         "status": "updated",
         "state": _state_payload(),

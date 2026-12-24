@@ -58,6 +58,17 @@ vllm_client = OpenAI(
 client = ollama_client  # backward-compatible alias
 _openai_client = None
 
+LLM_MODEL = os.getenv("LLM_MODEL", "gemma4:e4b")
+ALLOWED_MODELS = (
+    "openai:gpt-4.1-mini",
+    "openai:gpt-4o-mini",
+    "gemma4:e4b",
+    "gemma4:e2b",
+)
+EMBED_MODEL = os.getenv("EMBED_MODEL", "nomic-embed-text")
+OPENAI_EMBED_MODEL = os.getenv("OPENAI_EMBED_MODEL", "text-embedding-3-small")
+_OLLAMA_REACHABLE: bool | None = None
+
 
 def is_openai_configured() -> bool:
     key = os.getenv("OPENAI_API_KEY", "").strip()
@@ -103,21 +114,80 @@ def _get_openai_client() -> OpenAI:
     return _openai_client
 
 
-def embed_texts(texts: list[str]) -> np.ndarray:
-    """Compute L2-normalized embeddings via local Ollama nomic-embed-text (with OpenAI fallback)."""
-    if not texts:
-        return np.zeros((0, 768), dtype=np.float64)
-    try:
-        resp = ollama_client.embeddings.create(model=EMBED_MODEL, input=texts)
-    except Exception:
-        if is_openai_configured():
-            resp = _get_openai_client().embeddings.create(model="text-embedding-3-small", input=texts)
-        else:
-            raise
-    vecs = np.array([item.embedding for item in resp.data], dtype=np.float64)
+def _local_hash_embeddings(texts: list[str], dim: int = 768) -> np.ndarray:
+    """Deterministic local n-gram hashing fallback when no embedding API is reachable."""
+    vecs = np.zeros((len(texts), dim), dtype=np.float64)
+    for row_idx, text in enumerate(texts):
+        s = (text or "").lower()
+        for tok in re.findall(r"[a-z0-9_]+", s):
+            vecs[row_idx, hash(tok) % dim] += 1.0
+            for i in range(max(0, len(tok) - 2)):
+                vecs[row_idx, hash(tok[i:i + 3]) % dim] += 0.5
     norms = np.linalg.norm(vecs, axis=1, keepdims=True)
     norms = np.where(norms == 0, 1.0, norms)
     return vecs / norms
+
+
+def embed_texts(texts: list[str]) -> np.ndarray:
+    """Compute L2-normalized embeddings via Ollama, OpenAI fallback, or local hashing."""
+    global _OLLAMA_REACHABLE
+    if not texts:
+        return np.zeros((0, 768), dtype=np.float64)
+
+    prefer_openai = os.getenv("EMBED_PROVIDER", "").strip().lower() == "openai"
+    if not prefer_openai and _OLLAMA_REACHABLE is not False:
+        try:
+            resp = ollama_client.embeddings.create(model=EMBED_MODEL, input=texts)
+            _OLLAMA_REACHABLE = True
+            vecs = np.array([item.embedding for item in resp.data], dtype=np.float64)
+            norms = np.linalg.norm(vecs, axis=1, keepdims=True)
+            norms = np.where(norms == 0, 1.0, norms)
+            return vecs / norms
+        except Exception:
+            _OLLAMA_REACHABLE = False
+
+    if is_openai_configured():
+        resp = _get_openai_client().embeddings.create(model=OPENAI_EMBED_MODEL, input=texts)
+        vecs = np.array([item.embedding for item in resp.data], dtype=np.float64)
+        norms = np.linalg.norm(vecs, axis=1, keepdims=True)
+        norms = np.where(norms == 0, 1.0, norms)
+        return vecs / norms
+
+    return _local_hash_embeddings(texts)
+
+
+def _call_agent_llm_with_usage(
+    system_prompt: str,
+    user_prompt: str,
+    model: str = None,
+    num_predict: int = 800,
+) -> tuple[dict, dict]:
+    """Call ingestion agent LLM (OpenAI / vLLM / Ollama) and return (parsed_json, usage_with_model)."""
+    global _OLLAMA_REACHABLE
+    target_model = model or LLM_MODEL
+    if target_model.startswith("openai:") or target_model.startswith("gemma:"):
+        res, usage = _call_llm_with_usage(system_prompt, user_prompt, model=target_model, num_predict=num_predict)
+        return res, {**usage, "model": target_model}
+
+    if _OLLAMA_REACHABLE is not False:
+        try:
+            res, usage = _call_llm_with_usage(system_prompt, user_prompt, model="gemma4:e2b", num_predict=num_predict)
+            _OLLAMA_REACHABLE = True
+            return res, {**usage, "model": "gemma4:e2b"}
+        except Exception:
+            _OLLAMA_REACHABLE = False
+
+    if is_openai_configured():
+        fallback_model = LLM_MODEL if LLM_MODEL.startswith("openai:") else "openai:gpt-4o-mini"
+        res, usage = _call_llm_with_usage(system_prompt, user_prompt, model=fallback_model, num_predict=num_predict)
+        return res, {**usage, "model": fallback_model}
+
+    raise RuntimeError("Neither Ollama nor OpenAI is available.")
+
+
+def _call_agent_llm(system_prompt: str, user_prompt: str, num_predict: int = 800) -> dict:
+    """Call gemma4:e2b for ingestion agents, falling back to OpenAI when Ollama is unreachable."""
+    return _call_agent_llm_with_usage(system_prompt, user_prompt, num_predict=num_predict)[0]
 
 
 # ---------------- 1. CERTIFIED ONTOLOGY ----------------
@@ -416,8 +486,22 @@ def _detect_overlapping_columns(dfs: dict) -> list[dict]:
     return overlaps
 
 
-def _profile_schema_and_ddl(dfs: dict, ingest_model: str) -> tuple[str, list[dict], dict, list[dict], dict]:
-    """Stage 1: Schema Profiler & PostgreSQL DDL Generator."""
+_DB_DIALECT_LABELS = {
+    "postgresql": "PostgreSQL",
+    "mysql": "MySQL",
+    "mssql": "MSSQL (T-SQL)",
+    "oracle": "Oracle",
+    "sqlite": "SQLite",
+}
+
+
+def _profile_schema_and_ddl(
+    dfs: dict,
+    ingest_model: str,
+    db_engine: str = "postgresql",
+) -> tuple[str, list[dict], dict, list[dict], dict]:
+    """Stage 1: Schema Profiler & Dialect-Aware DDL Generator."""
+    dialect_name = _DB_DIALECT_LABELS.get((db_engine or "postgresql").lower(), "SQL")
     det_ddl, det_summary, det_meta = _deterministic_schema_profile(dfs)
 
     preview_payload = []
@@ -434,14 +518,14 @@ def _profile_schema_and_ddl(dfs: dict, ingest_model: str) -> tuple[str, list[dic
         })
 
     system_prompt = (
-        "You are a PostgreSQL Schema Profiler & DDL Generator. "
+        f"You are a {dialect_name} Schema Profiler & DDL Generator. "
         "Given table schemas and 3 sample rows per table, return ONLY valid JSON with keys:\n"
         "- 'tables': list of objects, each with 'table' (str), 'primary_key' (str or null), "
         "'description' (str), 'columns' (list of {'name': str, 'pg_type': str}), "
         "'foreign_keys' (list of {'column': str, 'ref_table': str, 'ref_column': str}).\n"
-        "- 'postgres_ddl': clean SQL string containing CREATE TABLE IF NOT EXISTS statements for all tables."
+        f"- 'postgres_ddl': clean {dialect_name} SQL string containing CREATE TABLE statements for all tables."
     )
-    user_prompt = f"Profile these tables and generate PostgreSQL DDL:\n{json.dumps(preview_payload, default=str)[:6000]}"
+    user_prompt = f"Profile these tables and generate {dialect_name} DDL:\n{json.dumps(preview_payload, default=str)[:18000]}"
 
     postgres_ddl = det_ddl
     schema_summary = det_summary
@@ -449,8 +533,7 @@ def _profile_schema_and_ddl(dfs: dict, ingest_model: str) -> tuple[str, list[dic
     usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "model": "deterministic"}
 
     try:
-        prof, raw_usage = _call_llm_with_usage(system_prompt, user_prompt, model=ingest_model, num_predict=900)
-        usage = {**raw_usage, "model": ingest_model if raw_usage.get("total_tokens", 0) > 0 else "deterministic"}
+        prof, usage = _call_agent_llm_with_usage(system_prompt, user_prompt, model=ingest_model, num_predict=900)
         if isinstance(prof.get("postgres_ddl"), str) and "CREATE TABLE" in prof["postgres_ddl"].upper():
             postgres_ddl = prof["postgres_ddl"].strip()
 
@@ -570,7 +653,7 @@ def _subagent_ontology_builder(
     system_prompt = (
         "You are Sub-Agent A (Ontology Builder). Given compact table schemas (columns[:40] and 2 sample rows), "
         "return ONLY valid JSON with keys:\n"
-        "- 'tables': list of {'id': table_name, 'label': table_name, 'synonyms': [str], 'description': str}\n"
+        "- 'tables': list of {'id': table_name, 'label': table_name, 'synonyms': [str], 'description': str} (clarify what ID/code columns actually represent from sample rows, e.g. animal RFID tag ID vs RFID reader device)\n"
         "- 'concepts': 3-5 logical domain concepts {'id': 'concept_...', 'label': str, 'targets': [table_name], 'description': str}\n"
         "- 'rules': 3-5 KPI/domain rules {'id': 'rule_...', 'label': str, 'targets': [table_name], 'content': str}\n"
         "- 'suggested_questions': 5 specific, answerable questions grounded in the actual column names & sample rows: "
@@ -590,8 +673,7 @@ def _subagent_ontology_builder(
     usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "model": "deterministic"}
 
     try:
-        resp, raw_usage = _call_llm_with_usage(system_prompt, user_prompt, model=ingest_model, num_predict=1400)
-        usage = {**raw_usage, "model": ingest_model if raw_usage.get("total_tokens", 0) > 0 else "deterministic"}
+        resp, usage = _call_agent_llm_with_usage(system_prompt, user_prompt, model=ingest_model, num_predict=800)
         for t in resp.get("tables", []):
             if isinstance(t, dict) and t.get("id"):
                 llm_tables[str(t["id"])] = t
@@ -873,8 +955,7 @@ def _subagent_kg_builder(
     usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "model": "deterministic"}
 
     try:
-        resp, raw_usage = _call_llm_with_usage(system_prompt, user_prompt, model=ingest_model, num_predict=1000)
-        usage = {**raw_usage, "model": ingest_model if raw_usage.get("total_tokens", 0) > 0 else "deterministic"}
+        resp, usage = _call_agent_llm_with_usage(system_prompt, user_prompt, model=ingest_model, num_predict=800)
         for n in resp.get("nodes", []):
             if isinstance(n, dict) and n.get("table") in dfs:
                 inferred_nodes[n["table"]] = n
@@ -1250,11 +1331,16 @@ def retrieve_context(
     k_notes: int = 4,
 ):
     q_vec = embed_texts([question])[0]
-    scores = np.einsum("ij,j->i", vectors, q_vec)
+    if not records or vectors is None or len(vectors) == 0:
+        tables_rows, rules_rows, notes_rows = [], [], []
+    else:
+        if vectors.ndim != 2 or vectors.shape[1] != q_vec.shape[0]:
+            vectors = embed_texts([r[3] for r in records])
+        scores = np.einsum("ij,j->i", vectors, q_vec)
 
-    tables_rows = _top_by_kind(records, scores, "table", k_tables)
-    rules_rows = _top_by_kind(records, scores, "rule", k_rules)
-    notes_rows = _top_by_kind(records, scores, "ops_note", k_notes)
+        tables_rows = _top_by_kind(records, scores, "table", k_tables)
+        rules_rows = _top_by_kind(records, scores, "rule", k_rules)
+        notes_rows = _top_by_kind(records, scores, "ops_note", k_notes)
 
     ontology_slice = [
         {"id": r[0], "kind": r[1], "label": r[2], "content": r[3]}
@@ -1339,10 +1425,16 @@ def _call_llm_with_usage(
             except Exception:
                 vllm_kwargs.pop("response_format", None)
                 resp = vllm_client.chat.completions.create(**vllm_kwargs)
-        raw = resp.choices[0].message.content.strip()
+        raw = (resp.choices[0].message.content or "").strip()
         if raw.startswith("```"):
             raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.DOTALL).strip()
-        return json.loads(raw), _extract_usage(resp)
+        try:
+            return json.loads(raw), _extract_usage(resp)
+        except json.JSONDecodeError:
+            s_idx, e_idx = raw.find("{"), raw.rfind("}")
+            if s_idx != -1 and e_idx > s_idx:
+                return json.loads(raw[s_idx:e_idx + 1]), _extract_usage(resp)
+            raise
 
     kwargs = dict(
         model=target_model,
@@ -1672,7 +1764,8 @@ def _verifier_logic_trap_critic(
         "(a) date/time filter boundaries vs _column_profile (min/max, e.g. 'last week' must anchor to dataset max date if 'now' is outside [min, max]; NOTE: LIKE 'YYYY-MM-DD%' is the standard valid SQLite pattern for ISO timestamps like '2026-08-01T00:00:00'—never warn about using LIKE instead of '=' on date columns),\n"
         "(b) categorical filter values vs top_values (exact casing/codes when filtering by a specific value; do NOT warn when grouping/ranking all values),\n"
         "(c) correct aggregation/grouping/NULL handling,\n"
-        "(d) whether the SQL actually answers every part of the user's question.\n"
+        "(d) whether the SQL actually answers every part of the user's question,\n"
+        "(e) semantic column fidelity: verify that every column used matches the actual concept asked in the question (if the question asks for 'RFID reader'/'readers' and no reader column exists, using an animal/tag 'rfid' column is a concept mismatch — WARN with score 20).\n"
         "Return ONLY valid JSON: {'status': 'PASS'|'WARN', 'score': int 0-100, 'detail': '1 short sentence'}"
     )
     artifact = f"SQL:\n{sql}" if mode == "sql" else f"KG Causal Answer:\n{final_answer}"
@@ -1894,8 +1987,12 @@ def ask(
     step1_sys = (
         "You are an Ontology Router. Given a compact JSON catalog of tables (with column names, no rows) "
         "and domain rules, select ONLY the tables and rules needed to answer the question. "
-        "Return ONLY valid JSON: {\"tables\": [str], \"rules\": [str], \"mode\": \"sql\"|\"kg\"}. "
-        "Use 'kg' ONLY for multi-hop turnaround/root-cause questions needing ops_notes; use 'sql' for counts, averages, percentages, rankings, filtering, joins."
+        "Return ONLY valid JSON: {\"tables\": [str], \"rules\": [str], \"mode\": \"sql\"|\"kg\"|\"unanswerable\", \"reason\": str|null}. "
+        "Use 'kg' ONLY for multi-hop turnaround/root-cause questions needing ops_notes; "
+        "use 'sql' for counts, averages, percentages, rankings, filtering, joins whenever relevant tables/columns exist "
+        "(NOTE: in scan/livestock tables like 'iotdatatagscan' or 'AnimalDetails', 'epc' and 'rfid' ARE valid animal/tag identifiers for counting scanned animals); "
+        "use 'unanswerable' ONLY if the requested concept truly does not exist in ANY table "
+        "(for example, asking for hardware 'RFID readers' when only an animal 'rfid' tag column exists and no 'ReadersDetails' table exists)."
     )
     step1_usr = (
         f"Question: {question}\n"
@@ -1907,12 +2004,15 @@ def ask(
     selected_tables = []
     selected_rules = []
     prelim_mode = "sql"
+    unanswerable_reason = None
     try:
         sel_json, sel_usage = _call_llm_with_usage(step1_sys, step1_usr, model=target_model, num_predict=220)
         selected_tables = [t for t in sel_json.get("tables", []) if t in all_tables_by_id]
         selected_rules = [r for r in sel_json.get("rules", []) if r in all_rules_by_id]
-        if sel_json.get("mode") in ("sql", "kg"):
+        if sel_json.get("mode") in ("sql", "kg", "unanswerable"):
             prelim_mode = sel_json["mode"]
+        if prelim_mode == "unanswerable":
+            unanswerable_reason = str(sel_json.get("reason") or "").strip() or None
     except Exception:
         pass
 
@@ -1929,15 +2029,15 @@ def ask(
         for rid in selected_rules
     ]
 
-    # ---- STEP 2: Internal KG Subgraph + Column Pruning (skip LLM if <= 12 cols total) ----
+    # ---- STEP 2: Internal KG Subgraph + Column Pruning (skip LLM if <= 25 cols total) ----
     total_selected_cols = sum(len(table_cols_map.get(t, [])) for t in selected_tables)
     col_usage = dict(zero_usage)
     selected_cols_map = {t: list(table_cols_map.get(t, [])) for t in selected_tables}
 
-    if total_selected_cols > 12 and prelim_mode == "sql":
+    if total_selected_cols > 25 and prelim_mode == "sql":
         step2_sys = (
             "You are a Column Pruner. Given the question and candidate tables with all their columns, "
-            "pick ONLY the column names needed to write the SQL query (include join/filter/group/select columns). "
+            "pick ONLY the column names needed to write the SQL query (include join/filter/group/select/ID/name columns). "
             "Return ONLY valid JSON: {\"columns\": {\"table_name\": [\"col1\", \"col2\"]}}."
         )
         step2_usr = (
@@ -1949,9 +2049,15 @@ def ask(
             pruned = col_json.get("columns", {})
             if isinstance(pruned, dict):
                 for t in selected_tables:
-                    cand = [c for c in pruned.get(t, []) if c in table_cols_map.get(t, [])]
+                    all_t_cols = table_cols_map.get(t, [])
+                    cand = [c for c in pruned.get(t, []) if c in all_t_cols]
                     if cand:
-                        selected_cols_map[t] = cand
+                        # Always retain primary/entity ID & name columns so Step 3 never misses key attributes
+                        key_cols = [
+                            c for c in all_t_cols
+                            if c.lower() == "id" or c.lower().endswith("id") or c.lower().endswith("name")
+                        ]
+                        selected_cols_map[t] = list(dict.fromkeys(cand + key_cols))
         except Exception:
             pass
 
@@ -1965,15 +2071,19 @@ def ask(
     system_prompt = (
         "You are a Flight Ops & Enterprise Data Assistant using SQLite and a Knowledge Graph. "
         "Return ONLY valid JSON with keys:\n"
-        "- 'mode': 'sql' (for counts, averages, percentages, rankings, joins, filtering) "
-        "or 'kg' (for root-cause / multi-hop turnaround chain + unstructured ops_notes reasoning).\n"
+        "- 'mode': 'sql' (for counts, averages, percentages, rankings, joins, filtering), "
+        "'kg' (for root-cause / multi-hop turnaround chain + unstructured ops_notes reasoning), "
+        "or 'unanswerable' (ONLY if the requested entity, device, metric, or concept does NOT exist in the selected tables/columns — NEVER substitute a different concept, e.g. do NOT treat an animal 'rfid' tag column as 'RFID readers', and NEVER use 'unanswerable' just because a date/filter value is outside `[min, max]` or has 0 matching rows: when the columns exist, ALWAYS use mode == 'sql' and run the SELECT query).\n"
         "- 'sql': a SINGLE valid SQLite SELECT query if mode == 'sql', else null (NEVER return multiple semicolon-separated queries; use CTEs or UNION ALL if combining results).\n"
-        "- 'answer': concise direct answer if mode == 'kg', else null. "
+        "- 'answer': concise direct answer if mode == 'kg' or mode == 'unanswerable' (for 'unanswerable', state clearly which requested data/column is missing from the loaded tables), else null. "
         "When mode == 'kg' for a root-cause question, trace the full causal chain from the earliest upstream event/ops_note through each flight leg (with delay mins) to the final outcome.\n"
         "If a question asks how something distorts a metric, include both the active-only and all-flights metrics in the SQL.\n"
         "Apply ALL date/time/category filters mentioned in the question using the exact format shown in the 3-row sample & `_column_profile`. "
         "For organization/entity/category name filters where exact spelling is not shown in `top_values`, prefer `LOWER(col) LIKE '%keyword%'` over exact `=`/`IN (...)`. "
         "(e.g., if a date column sample is '2026-08-01T00:00:00', filter with LIKE '2026-08-01%'). "
+        "For entity/organization/location name filters, if the question includes a trailing generic word not present in sample/`top_values` "
+        "(such as 'Organization', 'Company', 'Airport', 'Inc'), strip that suffix and use `LOWER(col) LIKE '%core_name%'` "
+        "(e.g., `LOWER(name) LIKE '%schwarz homestead%'` instead of `name = 'Schwarz Homestead Organization'`).\n"
         "Use '_column_profile' for each table (date min/max bounds for relative time queries like 'last week'/'latest', "
         "exact 'top_values' casing/codes for text filters, and numeric min/max). "
         "If today's date (`date('now')`) is outside `[min, max]`, anchor relative windows to the dataset's latest date "
@@ -1994,7 +2104,16 @@ def ask(
 --- RELEVANT KG SUBGRAPH ---
 {chr(10).join(kg_facts) if kg_facts else "None"}
 """
-    plan, gen_usage = _call_llm_with_usage(system_prompt, user_prompt, model=target_model, num_predict=400)
+    if prelim_mode == "unanswerable":
+        plan = {
+            "mode": "unanswerable",
+            "sql": None,
+            "answer": unanswerable_reason
+            or "The currently loaded tables do not contain the requested entity, device, or column to answer this question.",
+        }
+        gen_usage = dict(zero_usage)
+    else:
+        plan, gen_usage = _call_llm_with_usage(system_prompt, user_prompt, model=target_model, num_predict=400)
     is_sql_mode = plan.get("mode") == "sql" and bool(plan.get("sql"))
 
     agent_steps = [
@@ -2061,13 +2180,22 @@ def ask(
                         frames.append(sub_df)
                     res_df = pd.concat(frames, ignore_index=True)
                 conn.close()
-                # Auto-repair once if aggregate returned only NULL (e.g. date('now') missed historical _date_ranges)
-                if attempt == 0 and (res_df.empty or res_df.isna().all().all()):
+                # Auto-repair once if aggregate returned only NULL or 0 from a strict '=' string filter
+                is_zero_count = (
+                    len(res_df) == 1
+                    and res_df.shape[1] == 1
+                    and pd.api.types.is_numeric_dtype(res_df.iloc[:, 0])
+                    and res_df.iloc[0, 0] == 0
+                    and bool(re.search(r"=\s*'[^']+'", sql))
+                )
+                if attempt == 0 and (res_df.empty or res_df.isna().all().all() or is_zero_count):
                     retried = True
                     retry_prompt = (
-                        f"{user_prompt}\n\nPrevious SQL returned empty/NULL rows: {sql}\n"
-                        "Check `_date_ranges` and filter conditions (for relative phrases like 'last week' on historical data, "
-                        "anchor to `SELECT MAX(date_col)` instead of `date('now')`). Fix the SQL and return valid JSON."
+                        f"{user_prompt}\n\nPrevious SQL returned empty/NULL/0 rows: {sql}\n"
+                        "Check `_date_ranges` and string filters: for entity/organization names, strip trailing generic words "
+                        "(e.g. 'Organization') and use `LOWER(col) LIKE '%core_name%'` instead of strict `=`; "
+                        "for relative date phrases on historical data, anchor to `SELECT MAX(date_col)` instead of `date('now')`. "
+                        "Fix the SQL and return valid JSON."
                     )
                     plan, retry_usage = _call_llm_with_usage(system_prompt, retry_prompt, model=target_model)
                     gen_usage = _sum_usage(gen_usage, retry_usage)
@@ -2131,6 +2259,18 @@ def ask(
                     })
                     if verbose:
                         print("SQL Error:", exc)
+    elif plan.get("mode") == "unanswerable":
+        unans = (plan.get("answer") or "").strip() or (
+            "The currently loaded tables do not contain the data/column required to answer this question."
+        )
+        result["answer"] = unans
+        result["final_answer"] = unans
+        agent_steps.append({
+            "step": "Schema & Concept Check",
+            "detail": "Requested concept/column is not present in the loaded tables; avoided substituting an unrelated column.",
+        })
+        if verbose:
+            print("Unanswerable:", unans)
     else:
         kg_ans = (plan.get("answer") or "").strip() or "No answer generated."
         result["answer"] = kg_ans

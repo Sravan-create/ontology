@@ -630,19 +630,19 @@ def build_ontology_from_connected_db(integration_id: str, table_names: Optional[
 
     if engine == "postgresql":
         c, _ = _open_pg(saved)
-        list_sql = "SELECT table_schema, table_name FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', 'information_schema') AND table_type = 'BASE TABLE' ORDER BY table_schema, table_name LIMIT 20"
+        list_sql = "SELECT table_schema, table_name FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', 'information_schema') AND table_type = 'BASE TABLE' ORDER BY table_schema, table_name"
         quote = lambda s: f'"{s}"'
     elif engine == "mssql":
         c = _open_mssql(saved)
-        list_sql = "SELECT TOP 20 TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_SCHEMA, TABLE_NAME"
+        list_sql = "SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_SCHEMA, TABLE_NAME"
         quote = lambda s: f"[{s}]"
     elif engine == "mysql":
         c = _open_mysql(saved)
-        list_sql = "SELECT table_schema, table_name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE' ORDER BY table_name LIMIT 20"
+        list_sql = "SELECT table_schema, table_name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE' ORDER BY table_name"
         quote = lambda s: f"`{s}`"
     elif engine == "oracle":
         c = _open_oracle(saved)
-        list_sql = "SELECT USER, TABLE_NAME FROM USER_TABLES ORDER BY TABLE_NAME FETCH FIRST 20 ROWS ONLY"
+        list_sql = "SELECT USER, TABLE_NAME FROM USER_TABLES ORDER BY TABLE_NAME"
         quote = lambda s: f'"{s}"'
     else:
         raise RuntimeError(f"Unsupported engine '{engine}'.")
@@ -657,13 +657,7 @@ def build_ontology_from_connected_db(integration_id: str, table_names: Optional[
             full_name = f"{schema_n}.{tbl_n}" if schema_n else tbl_n
             if table_names and tbl_n not in table_names and full_name not in table_names:
                 continue
-            select_sql = (
-                f"SELECT TOP 500 * FROM {quote(schema_n)}.{quote(tbl_n)}"
-                if engine == "mssql"
-                else f"SELECT * FROM {quote(schema_n)}.{quote(tbl_n)} FETCH FIRST 500 ROWS ONLY"
-                if engine == "oracle"
-                else f"SELECT * FROM {quote(schema_n)}.{quote(tbl_n)} LIMIT 500"
-            )
+            select_sql = f"SELECT * FROM {quote(schema_n)}.{quote(tbl_n)}"
             try:
                 cur.execute(select_sql)
                 cols = [d[0] for d in (cur.description or [])]
@@ -679,14 +673,36 @@ def build_ontology_from_connected_db(integration_id: str, table_names: Optional[
     if not dfs:
         raise RuntimeError("No readable tables found in the connected database to build an ontology.")
 
+    ont_report = None
+    kg_report = None
+    profiler_usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "model": "deterministic"}
+    ont_usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "model": "deterministic"}
+    kg_usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "model": "deterministic"}
+    postgres_ddl = ""
+    schema_summary = []
     try:
-        postgres_ddl, schema_summary, table_meta, preview_payload = _ENGINE_REF._profile_schema_and_ddl(dfs)
-        storage_backend = _ENGINE_REF._load_storage_backend(dfs, _ENGINE_REF.DB_PATH, postgres_ddl)
-        records, custom_ontology, ont_report = _ENGINE_REF._subagent_ontology_builder(
-            dfs, schema_summary, table_meta, postgres_ddl, preview_payload
+        ingest_model = "openai:gpt-4.1-mini" if _ENGINE_REF.is_openai_configured() else f"gemma:{_ENGINE_REF.LOCAL_LLM_MODEL}"
+        overlaps = _ENGINE_REF._detect_overlapping_columns(dfs)
+        postgres_ddl, schema_summary, table_meta, preview_payload, profiler_usage = _ENGINE_REF._profile_schema_and_ddl(
+            dfs, ingest_model, db_engine=engine
         )
-        G, kg_report = _ENGINE_REF._subagent_kg_builder(dfs, schema_summary, preview_payload)
+        storage_backend = _ENGINE_REF._load_storage_backend(dfs, _ENGINE_REF.DB_PATH, postgres_ddl)
+        records, custom_ontology, ont_report, ont_usage = _ENGINE_REF._subagent_ontology_builder(
+            dfs, schema_summary, table_meta, postgres_ddl, preview_payload, overlaps, ingest_model
+        )
+        G, kg_report, kg_usage, kg_spec = _ENGINE_REF._subagent_kg_builder(
+            dfs, schema_summary, preview_payload, overlaps, ingest_model
+        )
+        custom_ontology.append({"id": "__kg_spec__", "kind": "kg_spec", "kg_spec": kg_spec})
         vectors = _ENGINE_REF.embed_texts([r[3] for r in records])
+        total_usage = _ENGINE_REF._sum_usage(profiler_usage, ont_usage, kg_usage)
+        print(
+            f"[MCP ONTOLOGY] tables={len(dfs)} ({storage_backend}) kg={G.number_of_nodes()}n/{G.number_of_edges()}e "
+            f"profiler(in={profiler_usage.get('input_tokens', 0)}, out={profiler_usage.get('output_tokens', 0)}) "
+            f"ontology(in={ont_usage.get('input_tokens', 0)}, out={ont_usage.get('output_tokens', 0)}) "
+            f"kg(in={kg_usage.get('input_tokens', 0)}, out={kg_usage.get('output_tokens', 0)}) "
+            f"total(in={total_usage['input_tokens']}, out={total_usage['output_tokens']}, total={total_usage['total_tokens']})"
+        )
     except Exception as agent_exc:
         print(f"[MCP Ontology] Agentic builder fallback ({agent_exc}); building deterministic Ontology & KG from DB schema/rows.")
         import networkx as nx
@@ -729,6 +745,20 @@ def build_ontology_from_connected_db(integration_id: str, table_names: Optional[
     _STATE_REF["G"] = G
     _STATE_REF["custom_ontology"] = custom_ontology
 
+    total_usage = _ENGINE_REF._sum_usage(profiler_usage, ont_usage, kg_usage)
+    token_usage = {
+        "schema_profiler": profiler_usage,
+        "ontology_builder": ont_usage,
+        "kg_builder": kg_usage,
+        "total": total_usage,
+    }
+    token_summary = (
+        f"\nTokens — Schema Profiler: in={profiler_usage.get('input_tokens', 0)}, out={profiler_usage.get('output_tokens', 0)} | "
+        f"Ontology: in={ont_usage.get('input_tokens', 0)}, out={ont_usage.get('output_tokens', 0)} | "
+        f"KG: in={kg_usage.get('input_tokens', 0)}, out={kg_usage.get('output_tokens', 0)} | "
+        f"Total: in={total_usage['input_tokens']}, out={total_usage['output_tokens']}"
+    )
+
     return {
         "status": "updated",
         "tables_loaded": {k: int(len(v)) for k, v in dfs.items()},
@@ -737,7 +767,21 @@ def build_ontology_from_connected_db(integration_id: str, table_names: Optional[
         "storage_backend": storage_backend,
         "ontology": _ENGINE_REF.export_ontology_graph(dfs, custom_ontology=custom_ontology),
         "kg": _ENGINE_REF.export_kg_graph(G),
-        "summary": f"Built Ontology & Knowledge Graph from **{len(dfs)}** database tables ({G.number_of_nodes()} KG nodes, {G.number_of_edges()} KG edges).",
+        "token_usage": token_usage,
+        "ingestion_report": {
+            "db_engine": engine,
+            "postgres_ddl": postgres_ddl,
+            "schema_summary": schema_summary,
+            "subagent_ontology": ont_report,
+            "subagent_kg": kg_report,
+            "storage_backend": storage_backend,
+            "token_usage": token_usage,
+        },
+        "summary": (
+            f"Built Ontology & Knowledge Graph from **{len(dfs)}** database tables "
+            f"({G.number_of_nodes()} KG nodes, {G.number_of_edges()} KG edges)."
+            f"{token_summary}"
+        ),
     }
 
 
