@@ -18,7 +18,6 @@ httpx>=0.28.1
 
 # Database Connectors (MCP / Onboarding)
 pymysql>=1.1.1
-# Optional connectors (uncomment if needed for PostgreSQL / SQL Server / Oracle):
-# psycopg2-binary>=2.9.9
-# pymssql>=2.3.0
-# oracledb>=2.4.0
+psycopg2-binary>=2.9.9
+pymssql>=2.3.0
+oracledb>=2.4.0

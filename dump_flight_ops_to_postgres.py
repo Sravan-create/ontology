@@ -8,7 +8,9 @@ If the PostgreSQL DSN is omitted, POSTGRES_URL, DATABASE_URL, or PG_DSN from
 the environment (or .env) will be used.
 """
 
+import json
 import os
+import re
 import sys
 import pandas as pd
 
@@ -73,11 +75,36 @@ def _to_pg_value(val):
     return val
 
 
+def _infer_table_name_from_key(key: str, fallback: str) -> str:
+    m = re.search(r"\bfrom\s+([a-zA-Z_][a-zA-Z0-9_]*)", key, flags=re.IGNORECASE)
+    if m:
+        return m.group(1)
+    cleaned = key.strip()
+    if cleaned and len(cleaned) <= 63 and " " not in cleaned:
+        return cleaned
+    return fallback
+
+
 def _read_sheets(file_path: str) -> dict[str, pd.DataFrame]:
     ext = os.path.splitext(file_path)[1].lower()
+    stem = os.path.splitext(os.path.basename(file_path))[0].strip() or "data"
     if ext == ".csv":
-        table_name = os.path.splitext(os.path.basename(file_path))[0].strip() or "data"
-        return {table_name: pd.read_csv(file_path)}
+        return {stem: pd.read_csv(file_path)}
+    if ext == ".json":
+        with open(file_path, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+        if isinstance(payload, list):
+            return {stem: pd.DataFrame(payload)}
+        if isinstance(payload, dict):
+            sheets = {}
+            for k, v in payload.items():
+                if isinstance(v, list):
+                    tname = _infer_table_name_from_key(str(k), stem)
+                    sheets[tname] = pd.DataFrame(v)
+            if sheets:
+                return sheets
+            return {stem: pd.DataFrame([payload])}
+        raise ValueError("Unsupported JSON structure: expected a list of objects or a dict of lists.")
     xls = pd.ExcelFile(file_path)
     return {sheet: pd.read_excel(xls, sheet_name=sheet) for sheet in xls.sheet_names}
 
