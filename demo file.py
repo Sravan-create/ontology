@@ -1,10 +1,13 @@
 import os
 import re
 import sys
+import csv
 import math
 import json
 import time
 import sqlite3
+import requests
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import pandas as pd
@@ -59,18 +62,91 @@ client = ollama_client  # backward-compatible alias
 _openai_client = None
 
 
+ANTHROPIC_MODEL = os.getenv("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001")
+
+
 def is_openai_configured() -> bool:
     key = os.getenv("OPENAI_API_KEY", "").strip()
     return bool(key and key != "ollama")
 
 
-LLM_MODEL = os.getenv("LLM_MODEL") or ("openai:gpt-4.1-mini" if is_openai_configured() else f"gemma:{LOCAL_LLM_MODEL}")
+def is_anthropic_configured() -> bool:
+    key = os.getenv("ANTHROPIC_API_KEY", "").strip()
+    return bool(key)
+
+
+LLM_MODEL = os.getenv("LLM_MODEL") or (
+    f"anthropic:{ANTHROPIC_MODEL}"
+    if is_anthropic_configured()
+    else ("openai:gpt-4.1-mini" if is_openai_configured() else f"gemma:{LOCAL_LLM_MODEL}")
+)
 ALLOWED_MODELS = (
+    f"anthropic:{ANTHROPIC_MODEL}",
     "openai:gpt-4.1-mini",
     "openai:gpt-4o-mini",
     f"gemma:{LOCAL_LLM_MODEL}",
 )
 EMBED_MODEL = os.getenv("EMBED_MODEL", "nomic-embed-text")
+
+
+def _extract_json_text(raw: str) -> str:
+    """Strip markdown code fences, trailing commas, and isolate JSON object/array if surrounded by prose."""
+    text = (raw or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.DOTALL).strip()
+    if not text.startswith("{") and not text.startswith("["):
+        m = re.search(r"\{.*\}", text, flags=re.DOTALL)
+        if m:
+            text = m.group(0)
+    text = re.sub(r",\s*([}\]])", r"\1", text)
+    return text
+
+
+def _call_anthropic_messages(
+    system_prompt: str,
+    user_prompt: str,
+    api_model: str = ANTHROPIC_MODEL,
+    json_mode: bool = True,
+    max_tokens: int = 8192,
+) -> tuple[str, dict]:
+    """Call Anthropic Messages API and return (text_or_json_str, usage_dict)."""
+    api_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("ANTHROPIC_API_KEY is not configured.")
+    sys_msg = system_prompt
+    messages = [{"role": "user", "content": user_prompt}]
+    if json_mode:
+        if "json" not in sys_msg.lower():
+            sys_msg = sys_msg + "\nReturn ONLY valid JSON."
+        messages.append({"role": "assistant", "content": "{"})
+    resp = requests.post(
+        "https://api.anthropic.com/v1/messages",
+        headers={
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        },
+        json={
+            "model": api_model,
+            "max_tokens": max_tokens,
+            "temperature": 0,
+            "system": sys_msg,
+            "messages": messages,
+        },
+        timeout=90,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    blocks = data.get("content", [])
+    text = "".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text").strip()
+    if json_mode:
+        if not text.startswith("{"):
+            text = "{" + text
+        text = _extract_json_text(text)
+    u = data.get("usage", {})
+    inp = int(u.get("input_tokens", 0) or 0)
+    out = int(u.get("output_tokens", 0) or 0)
+    return text, {"input_tokens": inp, "output_tokens": out, "total_tokens": inp + out}
 
 
 def _extract_usage(resp) -> dict:
@@ -245,19 +321,129 @@ def _sanitize_table_name(name: str, existing: dict) -> str:
     return tname
 
 
+def _llm_structure_text_to_tables(
+    raw_text: str,
+    stem: str,
+    ext: str,
+    model: str = None,
+) -> dict[str, list[dict]]:
+    """Use OpenAI (or active LLM) to read the first 2-3 records/sections and convert raw JSON/XML/TXT/MD into tabular sheets."""
+    target_model = model or (
+        f"anthropic:{ANTHROPIC_MODEL}"
+        if is_anthropic_configured()
+        else ("openai:gpt-4.1-mini" if is_openai_configured() else LLM_MODEL)
+    )
+    snippet = raw_text[:12000]
+    sys_p = (
+        f"You are a Data Structuring Agent. Given raw {ext.upper()} content (preview/records), "
+        "inspect the first 2-3 records or sections and convert ALL data present into clean relational sheet format(s). "
+        "Return ONLY valid JSON: "
+        '{"tables": [{"name": "table_name", "columns": ["col1", "col2"], "rows": [["v1", "v2"], ...]}]}. '
+        "Keep column names clean (snake_case or CamelCase, no spaces), ensure every row has the exact length of columns, "
+        "and include all records from the input."
+    )
+    usr_p = f"Filename stem: {stem}\nFormat: {ext}\n\nContent:\n{snippet}"
+    try:
+        out, _ = _call_llm_with_usage(sys_p, usr_p, model=target_model)
+        tables = {}
+        for t in out.get("tables", []):
+            if isinstance(t, dict) and t.get("columns") and isinstance(t.get("rows"), list):
+                cols = [str(c).strip() or f"col_{i}" for i, c in enumerate(t["columns"])]
+                rows = []
+                for r in t["rows"]:
+                    if isinstance(r, list):
+                        padded = (r + [None] * len(cols))[:len(cols)]
+                        rows.append(dict(zip(cols, padded)))
+                    elif isinstance(r, dict):
+                        rows.append({c: r.get(c) for c in cols})
+                if rows:
+                    tname = str(t.get("name") or stem)
+                    tables[tname] = rows
+        if tables:
+            return tables
+    except Exception:
+        pass
+    lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+    return {stem: [{"line_no": i + 1, "text": ln} for i, ln in enumerate(lines[:500])]}
+
+
+def _parse_markdown_tables(raw_text: str, stem: str) -> dict[str, pd.DataFrame]:
+    """Deterministically extract Markdown pipe tables (| col | col |) if present."""
+    lines = raw_text.splitlines()
+    tables: dict[str, pd.DataFrame] = {}
+    i = 0
+    idx = 1
+    while i < len(lines) - 1:
+        line = lines[i].strip()
+        sep = lines[i + 1].strip()
+        if "|" in line and re.match(r"^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?$", sep):
+            headers = [h.strip() for h in line.strip("|").split("|")]
+            rows = []
+            j = i + 2
+            while j < len(lines) and "|" in lines[j] and lines[j].strip():
+                vals = [v.strip() for v in lines[j].strip("|").split("|")]
+                vals = (vals + [None] * len(headers))[:len(headers)]
+                rows.append(vals)
+                j += 1
+            if rows and headers:
+                tname = stem if idx == 1 else f"{stem}_{idx}"
+                tables[tname] = pd.DataFrame(rows, columns=headers)
+                idx += 1
+            i = j
+            continue
+        i += 1
+    return tables
+
+
+def _parse_xml_to_dfs(raw_text: str, stem: str) -> dict[str, pd.DataFrame]:
+    """Extract repeating XML record elements into DataFrames."""
+    try:
+        root = ET.fromstring(raw_text)
+    except Exception:
+        return {}
+
+    def elem_to_flat_dict(el: ET.Element) -> dict:
+        row = {f"attr_{k}": v for k, v in el.attrib.items()}
+        for child in el:
+            tag = child.tag.split("}")[-1]
+            if len(child) == 0:
+                row[tag] = (child.text or "").strip()
+            else:
+                for sub in child:
+                    sub_tag = sub.tag.split("}")[-1]
+                    row[f"{tag}_{sub_tag}"] = (sub.text or "").strip()
+        if not row and el.text and el.text.strip():
+            row[el.tag.split("}")[-1]] = el.text.strip()
+        return row
+
+    children = list(root)
+    if not children:
+        return {}
+    # Check if root's children are repeating records, or one level deeper (e.g. <root><records><record>...)</records></root>)
+    if len(children) == 1 and len(list(children[0])) > 1:
+        children = list(children[0])
+
+    if len(children) >= 2:
+        rows = [elem_to_flat_dict(c) for c in children]
+        if rows and any(len(r) > 1 for r in rows):
+            return {stem: pd.DataFrame(rows)}
+    return {}
+
+
 def _read_sources_to_dfs(sources) -> tuple[dict[str, pd.DataFrame], list[dict]]:
-    """Read one or more .xlsx/.xls/.csv files into {table_name: DataFrame} and eval_questions."""
+    """Read .xlsx/.xls/.csv/.json/.txt/.xml/.md/.markdown files into {table_name: DataFrame} and eval_questions."""
     paths = [sources] if isinstance(sources, str) else list(sources)
     dfs: dict[str, pd.DataFrame] = {}
     sample_questions: list[dict] = []
 
     for path in paths:
         ext = os.path.splitext(path)[1].lower()
+        stem = os.path.splitext(os.path.basename(path))[0]
+
         if ext == ".csv":
-            stem = os.path.splitext(os.path.basename(path))[0]
             tname = _sanitize_table_name(stem, dfs)
             dfs[tname] = pd.read_csv(path)
-        else:
+        elif ext in (".xlsx", ".xls"):
             xls = pd.ExcelFile(path)
             for sheet in xls.sheet_names:
                 if sheet == "eval_questions":
@@ -271,6 +457,71 @@ def _read_sources_to_dfs(sources) -> tuple[dict[str, pd.DataFrame], list[dict]]:
                     continue
                 tname = _sanitize_table_name(sheet, dfs)
                 dfs[tname] = pd.read_excel(xls, sheet_name=sheet)
+        elif ext == ".json":
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                raw_text = f.read()
+            parsed = False
+            try:
+                data = json.loads(raw_text)
+                if isinstance(data, list) and data and all(isinstance(x, dict) for x in data):
+                    dfs[_sanitize_table_name(stem, dfs)] = pd.json_normalize(data, sep="_")
+                    parsed = True
+                elif isinstance(data, dict):
+                    list_keys = [k for k, v in data.items() if isinstance(v, list) and v and all(isinstance(x, dict) for x in v)]
+                    if list_keys:
+                        for k in list_keys:
+                            dfs[_sanitize_table_name(k if len(list_keys) > 1 else stem, dfs)] = pd.json_normalize(data[k], sep="_")
+                        parsed = True
+                    else:
+                        dfs[_sanitize_table_name(stem, dfs)] = pd.json_normalize([data], sep="_")
+                        parsed = True
+            except Exception:
+                pass
+            if not parsed:
+                for tname, rows in _llm_structure_text_to_tables(raw_text, stem, ext).items():
+                    dfs[_sanitize_table_name(tname, dfs)] = pd.DataFrame(rows)
+        elif ext == ".xml":
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                raw_text = f.read()
+            xml_dfs = _parse_xml_to_dfs(raw_text, stem)
+            if xml_dfs:
+                for k, v in xml_dfs.items():
+                    dfs[_sanitize_table_name(k, dfs)] = v
+            else:
+                for tname, rows in _llm_structure_text_to_tables(raw_text, stem, ext).items():
+                    dfs[_sanitize_table_name(tname, dfs)] = pd.DataFrame(rows)
+        elif ext in (".md", ".markdown"):
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                raw_text = f.read()
+            md_dfs = _parse_markdown_tables(raw_text, stem)
+            if md_dfs:
+                for k, v in md_dfs.items():
+                    dfs[_sanitize_table_name(k, dfs)] = v
+            else:
+                for tname, rows in _llm_structure_text_to_tables(raw_text, stem, ext).items():
+                    dfs[_sanitize_table_name(tname, dfs)] = pd.DataFrame(rows)
+        elif ext == ".txt":
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                raw_text = f.read()
+            parsed = False
+            try:
+                non_empty = [ln for ln in raw_text.splitlines() if ln.strip()]
+                if len(non_empty) >= 3:
+                    sample_lines = "\n".join(non_empty[:10])
+                    dialect = csv.Sniffer().sniff(sample_lines, delimiters=",\t|;")
+                    df_txt = pd.read_csv(path, sep=dialect.delimiter)
+                    looks_like_headers = all(
+                        len(str(c)) <= 32 and ":" not in str(c) and "." not in str(c)
+                        for c in df_txt.columns
+                    )
+                    if looks_like_headers and len(df_txt.columns) >= 2 and len(df_txt) >= 1:
+                        dfs[_sanitize_table_name(stem, dfs)] = df_txt
+                        parsed = True
+            except Exception:
+                pass
+            if not parsed:
+                for tname, rows in _llm_structure_text_to_tables(raw_text, stem, ext).items():
+                    dfs[_sanitize_table_name(tname, dfs)] = pd.DataFrame(rows)
 
     return dfs, sample_questions
 
@@ -940,8 +1191,12 @@ def _subagent_kg_builder(
 
 
 def load_workbook_with_agents(excel_path: str = DEFAULT_EXCEL_PATH, db_path: str = DB_PATH):
-    """Intelligent 3-stage upload & update pipeline (OpenAI gpt-4.1-mini default when configured, else vLLM Gemma)."""
-    ingest_model = "openai:gpt-4.1-mini" if is_openai_configured() else f"gemma:{LOCAL_LLM_MODEL}"
+    """Intelligent 3-stage upload & update pipeline (Anthropic Haiku 4.5 default when configured, else OpenAI, else vLLM Gemma)."""
+    ingest_model = (
+        f"anthropic:{ANTHROPIC_MODEL}"
+        if is_anthropic_configured()
+        else ("openai:gpt-4.1-mini" if is_openai_configured() else f"gemma:{LOCAL_LLM_MODEL}")
+    )
     dfs, _ = _read_sources_to_dfs(excel_path)
     overlaps = _detect_overlapping_columns(dfs)
 
@@ -1310,6 +1565,13 @@ def _call_llm_with_usage(
         {"role": "user", "content": user_prompt},
     ]
 
+    if target_model.startswith("anthropic:"):
+        api_model = target_model.split(":", 1)[1]
+        raw, usage = _call_anthropic_messages(
+            system_prompt, user_prompt, api_model=api_model, json_mode=True, max_tokens=8192
+        )
+        return json.loads(raw), usage
+
     if target_model.startswith("openai:"):
         api_model = target_model.split(":", 1)[1]
         resp = _get_openai_client().chat.completions.create(
@@ -1412,6 +1674,20 @@ def _synthesize_sql_answer(question: str, df: pd.DataFrame, model_name: str = No
 
     try:
         active_model = model_name or LLM_MODEL
+        sys_msg = (
+            "You are an executive operations & data analyst. "
+            "Given a user question and the exact SQL query result table, write a clear, concise, "
+            "well-structured 1 to 2 sentence answer in natural English. "
+            "Cite exact numbers, IDs, and units from the table. Do NOT mention SQL, tables, or column names literally."
+        )
+        user_msg = f"Question: {question}\n\nQuery Result ({n_rows} row(s)):\n{table_preview}"
+        if active_model.startswith("anthropic:"):
+            api_model = active_model.split(":", 1)[1]
+            text, usage = _call_anthropic_messages(
+                sys_msg, user_msg, api_model=api_model, json_mode=False, max_tokens=512
+            )
+            if text:
+                return text, usage
         is_openai = active_model.startswith("openai:")
         is_vllm = active_model.startswith("gemma:")
         if is_openai:
@@ -1423,13 +1699,6 @@ def _synthesize_sql_answer(question: str, df: pd.DataFrame, model_name: str = No
         else:
             client_obj = ollama_client
             target_model = active_model
-        sys_msg = (
-            "You are an executive aviation operations analyst. "
-            "Given a user question and the exact SQL query result table, write a clear, concise, "
-            "well-structured 1 to 2 sentence answer in natural English. "
-            "Cite exact numbers, IDs, and units from the table. Do NOT mention SQL, tables, or column names literally."
-        )
-        user_msg = f"Question: {question}\n\nQuery Result ({n_rows} row(s)):\n{table_preview}"
         kwargs = {
             "model": target_model,
             "temperature": 0,
@@ -1663,21 +1932,27 @@ def _verifier_logic_trap_critic(
     ontology_text: str,
     verifier_model: str,
     sample_context: dict = None,
+    res_row_count: int = None,
+    all_table_names: list[str] = None,
 ) -> tuple[dict, dict]:
     """Agent 3: Logic & Trap Critic with shared sample_context (_column_profile + 3 rows)."""
     ctx_str = json.dumps(sample_context or {}, default=str)[:1800]
+    tables_info = ", ".join(all_table_names) if all_table_names else "Unknown"
     sys_p = (
         "You are Agent 3 (Logic & Trap Critic). Audit the SQL query (or KG causal answer) against the question, "
         "ontology rules, and shared sample_context (_column_profile + 3 sample rows). Check:\n"
         "(a) date/time filter boundaries vs _column_profile (min/max, e.g. 'last week' must anchor to dataset max date if 'now' is outside [min, max]; NOTE: LIKE 'YYYY-MM-DD%' is the standard valid SQLite pattern for ISO timestamps like '2026-08-01T00:00:00'—never warn about using LIKE instead of '=' on date columns),\n"
         "(b) categorical filter values vs top_values (exact casing/codes when filtering by a specific value; do NOT warn when grouping/ranking all values),\n"
         "(c) correct aggregation/grouping/NULL handling,\n"
-        "(d) whether the SQL actually answers every part of the user's question.\n"
+        "(d) whether the SQL actually answers every part of the user's question,\n"
+        "(e) RAW UUID CHECK: if the SQL returns raw UUIDs (e.g. organizationId, locationId, enclosureId) when a lookup table with human-readable names (e.g. organizationsdetails, locationdetails, enclosuredetails) exists in Available Tables, flag WARN (score <= 70) and instruct the Main Agent to JOIN the lookup table for names,\n"
+        "(f) OVER-FILTERING CHECK: if Returned Row Count is 0 AND the SQL contains unrequested filters (such as isActive = 1 when the user did not ask for active-only), flag WARN (score <= 65).\n"
         "Return ONLY valid JSON: {'status': 'PASS'|'WARN', 'score': int 0-100, 'detail': '1 short sentence'}"
     )
-    artifact = f"SQL:\n{sql}" if mode == "sql" else f"KG Causal Answer:\n{final_answer}"
+    artifact = f"SQL (Returned Row Count: {res_row_count}):\n{sql}" if mode == "sql" else f"KG Causal Answer:\n{final_answer}"
     usr_p = (
         f"Question: {question}\n{artifact}\n\n"
+        f"Available Tables in Ontology: {tables_info}\n\n"
         f"Shared Sample Context (_column_profile + 3 rows):\n{ctx_str}\n\n"
         f"Ontology & Rules:\n{ontology_text[:1500]}"
     )
@@ -1718,10 +1993,17 @@ def _run_verifier_swarm(
     target_model: str,
     selected_rules: list[str] = None,
     sample_context: dict = None,
+    all_table_names: list[str] = None,
 ) -> tuple[dict, str, dict]:
     """Run 3 specialist verifier agents in parallel with shared sample_context."""
-    verifier_model = "openai:gpt-4.1-mini" if target_model.startswith("openai:") else f"gemma:{LOCAL_LLM_MODEL}"
+    if target_model.startswith("anthropic:"):
+        verifier_model = f"anthropic:{ANTHROPIC_MODEL}"
+    elif target_model.startswith("openai:"):
+        verifier_model = "openai:gpt-4.1-mini"
+    else:
+        verifier_model = f"gemma:{LOCAL_LLM_MODEL}"
 
+    res_row_count = 0 if res_df is None else int(len(res_df))
     with ThreadPoolExecutor(max_workers=3) as pool:
         f1 = pool.submit(
             _verifier_ontology_rule_auditor,
@@ -1733,7 +2015,7 @@ def _run_verifier_swarm(
         )
         f3 = pool.submit(
             _verifier_logic_trap_critic,
-            question, mode, sql, final_answer, ontology_text, verifier_model, sample_context,
+            question, mode, sql, final_answer, ontology_text, verifier_model, sample_context, res_row_count, all_table_names,
         )
         a1 = f1.result()
         a2, u2 = f2.result()
@@ -2155,6 +2437,7 @@ def ask(
         ontology_slice,
     )
 
+    all_table_names = list(all_tables_by_id.keys())
     verification, verified_answer, verifier_usage = _run_verifier_swarm(
         question=question,
         mode=result.get("mode") or "",
@@ -2169,6 +2452,7 @@ def ask(
         target_model=target_model,
         selected_rules=selected_rules,
         sample_context=sample_context,
+        all_table_names=all_table_names,
     )
 
     # ---- Closed-Loop Agentic Reflection (max 1 cycle when WARN or score < 85) ----
@@ -2249,9 +2533,13 @@ def ask(
                 target_model=target_model,
                 selected_rules=selected_rules,
                 sample_context=sample_context,
+                all_table_names=all_table_names,
             )
             verifier_usage = _sum_usage(verifier_usage, refl_ver_usage)
-            if refl_ver["accuracy_score"] >= orig_score or orig_had_issue:
+            orig_df = result.get("df")
+            orig_has_rows = orig_df is not None and not orig_df.empty and not orig_df.isna().all().all()
+            refl_lost_rows = orig_has_rows and (refl_df is None or refl_df.empty or refl_df.isna().all().all())
+            if not refl_lost_rows and (refl_ver["accuracy_score"] >= orig_score or orig_had_issue):
                 result["sql"] = refl_sql
                 result["df"] = refl_df
                 result["relevant_ontology_ids"] = refl_rel_ids

@@ -4,9 +4,10 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Flight Ops Ontology &amp; 3D Knowledge Graph Studio</title>
-  <script src="https://unpkg.com/three@0.160.0/build/three.min.js"></script>
-  <script src="https://unpkg.com/three-spritetext@1.9.6/dist/three-spritetext.min.js"></script>
+  <script src="https://unpkg.com/three@0.147.0/build/three.min.js"></script>
+  <script src="https://unpkg.com/three-spritetext@1.6.5/dist/three-spritetext.min.js"></script>
   <script src="https://unpkg.com/3d-force-graph@1.73.4/dist/3d-force-graph.min.js"></script>
+  <script src="https://unpkg.com/force-graph@1.43.5/dist/force-graph.min.js"></script>
   <style>
     :root {
       --bg: #f8fafc;
@@ -196,6 +197,8 @@
     .side-deck {
       width: 52%;
       min-width: 440px;
+      height: 100%;
+      overflow: hidden;
       border-left: 1px solid var(--border);
       background: var(--bg);
       display: flex;
@@ -1012,6 +1015,7 @@
         <label class="pill" for="modelSelect">
           Model:
           <select id="modelSelect" class="model-select" aria-label="Select LLM Model">
+            <option value="anthropic:claude-haiku-4-5-20251001">Claude Haiku 4.5 (Anthropic API)</option>
             <option value="openai:gpt-4.1-mini">OpenAI gpt-4.1-mini (Fast API)</option>
             <option value="openai:gpt-4o-mini">OpenAI gpt-4o-mini (Fast API)</option>
             <option value="gemma:google/gemma-4-26B-A4B-it">Gemma 4 26B (Cloud vLLM)</option>
@@ -1170,8 +1174,8 @@
         </div>
         <div class="upload-row">
           <label class="file-label">
-            <input id="excelFileInput" type="file" accept=".xlsx,.xls,.csv" multiple />
-            <span id="fileLabelText">Choose .xlsx workbook or .csv file(s) to upload...</span>
+            <input id="excelFileInput" type="file" accept=".xlsx,.xls,.csv,.json,.txt,.xml,.md,.markdown" multiple />
+            <span id="fileLabelText">Choose .xlsx, .csv, .json, .txt, .xml, or .md file(s)...</span>
           </label>
           <button id="updateBtn" class="btn btn-primary" type="button">Update Ontology &amp; KG</button>
         </div>
@@ -1228,6 +1232,7 @@
     ];
 
     const MODEL_LABELS = {
+      "anthropic:claude-haiku-4-5-20251001": "Claude Haiku 4.5 (Anthropic API)",
       "openai:gpt-4.1-mini": "OpenAI gpt-4.1-mini (Fast API)",
       "openai:gpt-4o-mini": "OpenAI gpt-4o-mini (Fast API)",
       "gemma:google/gemma-4-26B-A4B-it": "Gemma 4 26B (Cloud vLLM)",
@@ -1236,6 +1241,8 @@
     let activeView = "ontology"; // 'ontology' | 'kg' | 'data'
     let activeTableName = null;
     let currentTablesMap = {};
+    let currentRenderedNodeCount = 0;
+    let is2DFallback = false;
     let graphData = { ontology: { nodes: [], links: [] }, kg: { nodes: [], links: [] } };
     let hiddenTypes = new Set();
 
@@ -1274,8 +1281,12 @@
 
     function refreshGraphAppearance() {
       if (!graphInstance) return;
+      if (is2DFallback) {
+        graphInstance.nodeCanvasObject(graphInstance.nodeCanvasObject());
+      } else {
+        graphInstance.nodeThreeObject(graphInstance.nodeThreeObject());
+      }
       graphInstance
-        .nodeThreeObject(graphInstance.nodeThreeObject())
         .linkColor(graphInstance.linkColor())
         .linkWidth(graphInstance.linkWidth());
     }
@@ -1342,8 +1353,9 @@
 
       const group = new THREE.Group();
       const geometry = new THREE.SphereGeometry(radius, 16, 16);
+      const linearColor = new THREE.Color(sphereColor).convertSRGBToLinear();
       const material = new THREE.MeshLambertMaterial({
-        color: sphereColor,
+        color: linearColor,
         transparent: true,
         opacity,
         depthWrite: !isDimmed,
@@ -1351,34 +1363,35 @@
       const sphere = new THREE.Mesh(geometry, material);
       group.add(sphere);
 
-      if (typeof SpriteText !== "undefined") {
+      const isHubOrOntology = activeView === "ontology" || ["Table", "Concept", "Rule"].includes(node.type);
+      const isRowLeaf = String(node.id || "").includes("#") || node.type === "Entity";
+      const shouldRenderLabel = !isDimmed && (
+        isHubOrOntology ||
+        isFocus ||
+        isHighlighted ||
+        currentRenderedNodeCount <= 220 ||
+        (!isRowLeaf && (node.__renderIdx || 0) < 120)
+      );
+
+      if (typeof SpriteText !== "undefined" && shouldRenderLabel) {
         const label = new SpriteText(String(node.label || node.id));
-        if (isDimmed) {
-          label.visible = false;
-          if (label.material) {
-            label.material.transparent = true;
-            label.material.opacity = 0.02;
-            label.material.depthWrite = false;
-          }
-        } else {
-          label.visible = true;
-          label.color = "#0f172a";
-          label.fontWeight = (isFocus || isHighlighted) ? "700" : "500";
-          label.backgroundColor = isFocus
-            ? "rgba(219, 234, 254, 0.96)"
-            : "rgba(248, 250, 252, 0.92)";
-          label.borderColor = isFocus ? "#2563eb" : "#cbd5e1";
-          label.borderWidth = isFocus ? 0.65 : 0.35;
-          label.borderRadius = 3;
-          label.padding = 1.4;
-          label.textHeight = isFocus ? 4.4 : 3.3;
-          if (label.material) {
-            label.material.transparent = true;
-            label.material.opacity = 1.0;
-            label.material.depthWrite = false;
-          }
+        label.visible = true;
+        label.color = "#0f172a";
+        label.fontWeight = (isFocus || isHighlighted) ? "700" : "500";
+        label.backgroundColor = isFocus
+          ? "rgba(219, 234, 254, 0.96)"
+          : "rgba(248, 250, 252, 0.92)";
+        label.borderColor = isFocus ? "#2563eb" : "#cbd5e1";
+        label.borderWidth = isFocus ? 0.65 : 0.35;
+        label.borderRadius = 3;
+        label.padding = 1.0;
+        label.textHeight = isFocus ? 3.2 : 2.2;
+        if (label.material) {
+          label.material.transparent = true;
+          label.material.opacity = 1.0;
+          label.material.depthWrite = false;
         }
-        label.position.set(0, radius + 4.5, 0);
+        label.position.set(0, radius + 3.0, 0);
         group.add(label);
       }
 
@@ -1388,65 +1401,172 @@
     function init3DGraph() {
       const container = el("graph3d");
       const stage = container.parentElement;
-      graphInstance = ForceGraph3D()(container)
-        .backgroundColor("#f8fafc")
-        .nodeLabel((n) => `${n.label || n.id} [${n.type}]`)
-        .nodeThreeObjectExtend(false)
-        .nodeThreeObject((n) => buildNodeObject(n))
-        .linkLabel((l) => l.rel || "")
-        .linkColor((l) => {
-          const [s, t] = getLinkEndpoints(l);
-          const hasHighlight = highlightedSet.size > 0;
-          if (hasHighlight) {
-            if (highlightedSet.has(s) && highlightedSet.has(t)) {
-              if (l.rel === "PREV_FLIGHT") return "#e11d48";
-              if (l.rel === "GOVERNS") return "#f59e0b";
-              return "#2563eb";
+      try {
+        if (typeof ForceGraph3D === "undefined") {
+          throw new Error("3d-force-graph library failed to load from CDN.");
+        }
+        try {
+          graphInstance = ForceGraph3D()(container);
+        } catch (_webglErr) {
+          container.replaceChildren();
+          graphInstance = ForceGraph3D({
+            rendererConfig: { antialias: false, failIfMajorPerformanceCaveat: false, powerPreference: "default" }
+          })(container);
+        }
+        graphInstance
+          .backgroundColor("#f8fafc")
+          .nodeLabel((n) => `${n.label || n.id} [${n.type}]`)
+          .nodeThreeObjectExtend(false)
+          .nodeThreeObject((n) => buildNodeObject(n))
+          .linkLabel((l) => l.rel || "")
+          .linkColor((l) => {
+            const [s, t] = getLinkEndpoints(l);
+            const hasHighlight = highlightedSet.size > 0;
+            if (hasHighlight) {
+              if (highlightedSet.has(s) && highlightedSet.has(t)) {
+                if (l.rel === "PREV_FLIGHT") return "#e11d48";
+                if (l.rel === "GOVERNS") return "#f59e0b";
+                return "#2563eb";
+              }
+              return "rgba(148, 163, 184, 0.04)";
             }
-            return "rgba(148, 163, 184, 0.04)";
-          }
-          if (l.rel === "PREV_FLIGHT") return "#e11d48";
-          if (l.rel === "GOVERNS") return "#d97706";
-          if (l.rel === "HAS_NOTE") return "#f43f5e";
-          return "rgba(37, 99, 235, 0.38)";
-        })
-        .linkWidth((l) => {
-          const [s, t] = getLinkEndpoints(l);
-          if (highlightedSet.size > 0) {
-            return (highlightedSet.has(s) && highlightedSet.has(t)) ? 2.6 : 0.25;
-          }
-          return 1.1;
-        })
-        .linkDirectionalArrowLength(3.5)
-        .linkDirectionalArrowRelPos(1)
-        .onEngineStop(() => {
-          if (shouldAutoFit && graphInstance) {
+            if (l.rel === "PREV_FLIGHT") return "#e11d48";
+            if (l.rel === "GOVERNS") return "#d97706";
+            if (l.rel === "HAS_NOTE") return "#f43f5e";
+            return "rgba(37, 99, 235, 0.38)";
+          })
+          .linkWidth((l) => {
+            const [s, t] = getLinkEndpoints(l);
+            if (highlightedSet.size > 0) {
+              return (highlightedSet.has(s) && highlightedSet.has(t)) ? 2.6 : 0.25;
+            }
+            return 1.1;
+          })
+          .linkDirectionalArrowLength(3.5)
+          .linkDirectionalArrowRelPos(1)
+          .d3VelocityDecay(0.35)
+          .onEngineStop(() => {
+            if (shouldAutoFit && graphInstance) {
+              shouldAutoFit = false;
+              fitGraphSafely(450);
+            }
+          })
+          .onNodeClick((node) => {
             shouldAutoFit = false;
-            if (graphInstance.controls && graphInstance.controls().target) {
-              graphInstance.controls().target.set(0, 0, 0);
-            }
-            graphInstance.zoomToFit(450, 50);
-          }
-        })
-        .onNodeClick((node) => {
-          shouldAutoFit = false;
-          showInspector(node);
-          focusCameraOnNode(node);
-        });
+            showInspector(node);
+            focusCameraOnNode(node);
+          });
 
-      if (typeof ResizeObserver !== "undefined") {
-        const ro = new ResizeObserver((entries) => {
-          for (const entry of entries) {
-            const { width, height } = entry.contentRect;
-            if (width > 0 && height > 0 && graphInstance) {
-              graphInstance.width(width).height(height);
+        if (graphInstance.d3Force("charge")) {
+          graphInstance.d3Force("charge").strength(-40);
+        }
+
+        if (typeof ResizeObserver !== "undefined") {
+          const ro = new ResizeObserver((entries) => {
+            for (const entry of entries) {
+              const { width, height } = entry.contentRect;
+              if (width > 0 && height > 0 && graphInstance) {
+                graphInstance.width(width).height(height);
+              }
             }
+          });
+          ro.observe(stage);
+        }
+        resizeGraph();
+        window.addEventListener("resize", resizeGraph);
+      } catch (err) {
+        console.warn("WebGL 3D unavailable, falling back to interactive 2D Canvas:", err);
+        container.replaceChildren();
+        if (typeof ForceGraph !== "undefined") {
+          is2DFallback = true;
+          graphInstance = ForceGraph()(container)
+            .backgroundColor("#f8fafc")
+            .nodeLabel((n) => `${n.label || n.id} [${n.type}]`)
+            .nodeCanvasObject((node, ctx, globalScale) => {
+              const hasHighlight = highlightedSet.size > 0;
+              const isFocus = focusNodeIds.has(node.id);
+              const isHighlighted = highlightedSet.has(node.id);
+              const isDimmed = hasHighlight && !isHighlighted;
+              const baseColor = getNodeColor(node.type);
+              const color = isDimmed ? "#e2e8f0" : (isFocus ? "#2563eb" : baseColor);
+              const r = isDimmed ? 3.5 : (isFocus ? 7.5 : (isHighlighted ? 6.5 : 5.5));
+
+              ctx.save();
+              ctx.globalAlpha = isDimmed ? 0.14 : 0.96;
+              ctx.beginPath();
+              ctx.arc(node.x, node.y, r, 0, 2 * Math.PI, false);
+              ctx.fillStyle = color;
+              ctx.fill();
+
+              const showLbl = !isDimmed && (activeView === "ontology" || isFocus || isHighlighted || currentRenderedNodeCount <= 160 || !String(node.id || "").includes("#"));
+              if (showLbl) {
+                const label = String(node.label || node.id);
+                const fontSize = 11 / Math.max(0.8, globalScale);
+                ctx.font = `${(isFocus || isHighlighted) ? "700" : "500"} ${fontSize}px -apple-system, sans-serif`;
+                const tw = ctx.measureText(label).width;
+                const pad = 3 / Math.max(0.8, globalScale);
+                ctx.fillStyle = isFocus ? "rgba(219, 234, 254, 0.95)" : "rgba(255, 255, 255, 0.92)";
+                ctx.strokeStyle = isFocus ? "#2563eb" : "#cbd5e1";
+                ctx.lineWidth = 0.8 / Math.max(0.8, globalScale);
+                ctx.beginPath();
+                ctx.rect(node.x - tw / 2 - pad, node.y + r + 1.5, tw + pad * 2, fontSize + pad * 1.4);
+                ctx.fill();
+                ctx.stroke();
+                ctx.textAlign = "center";
+                ctx.textBaseline = "top";
+                ctx.fillStyle = "#0f172a";
+                ctx.fillText(label, node.x, node.y + r + 1.5 + pad * 0.7);
+              }
+              ctx.restore();
+            })
+            .linkColor((l) => {
+              const [s, t] = getLinkEndpoints(l);
+              if (highlightedSet.size > 0) {
+                return (highlightedSet.has(s) && highlightedSet.has(t)) ? "#2563eb" : "rgba(148, 163, 184, 0.08)";
+              }
+              if (l.rel === "PREV_FLIGHT") return "#e11d48";
+              if (l.rel === "GOVERNS") return "#d97706";
+              return "rgba(37, 99, 235, 0.35)";
+            })
+            .linkWidth((l) => {
+              const [s, t] = getLinkEndpoints(l);
+              return (highlightedSet.size > 0 && highlightedSet.has(s) && highlightedSet.has(t)) ? 2.4 : 1.1;
+            })
+            .linkDirectionalArrowLength(4)
+            .linkDirectionalArrowRelPos(1)
+            .onEngineStop(() => {
+              if (shouldAutoFit && graphInstance) {
+                shouldAutoFit = false;
+                graphInstance.zoomToFit(400, 95);
+              }
+            })
+            .onNodeClick((node) => {
+              shouldAutoFit = false;
+              showInspector(node);
+            });
+
+          if (typeof ResizeObserver !== "undefined") {
+            const ro = new ResizeObserver((entries) => {
+              for (const entry of entries) {
+                const { width, height } = entry.contentRect;
+                if (width > 0 && height > 0 && graphInstance) {
+                  graphInstance.width(width).height(height);
+                }
+              }
+            });
+            ro.observe(stage);
           }
-        });
-        ro.observe(stage);
+          resizeGraph();
+          window.addEventListener("resize", resizeGraph);
+        } else {
+          graphInstance = null;
+          const msgBox = document.createElement("div");
+          msgBox.className = "error-box";
+          msgBox.style.margin = "24px";
+          msgBox.textContent = `3D Renderer Error: ${err && err.message ? err.message : String(err)}`;
+          container.replaceChildren(msgBox);
+        }
       }
-      resizeGraph();
-      window.addEventListener("resize", resizeGraph);
     }
 
     function resizeGraph() {
@@ -1496,6 +1616,38 @@
       }
     }
 
+    function fitGraphSafely(durationMs = 450) {
+      if (!graphInstance) return;
+      if (is2DFallback) {
+        graphInstance.zoomToFit(durationMs, 95);
+        return;
+      }
+      const nodes = (graphInstance.graphData && graphInstance.graphData().nodes) || [];
+      let sumX = 0, sumY = 0, sumZ = 0, count = 0;
+      for (const n of nodes) {
+        if (typeof n.x === "number" && typeof n.y === "number" && typeof n.z === "number") {
+          sumX += n.x; sumY += n.y; sumZ += n.z; count++;
+        }
+      }
+      const cx = count ? sumX / count : 0;
+      const cy = count ? sumY / count : 0;
+      const cz = count ? sumZ / count : 0;
+      let maxR = 40;
+      for (const n of nodes) {
+        if (typeof n.x === "number") {
+          const r = Math.hypot(n.x - cx, (n.y || 0) - cy, (n.z || 0) - cz);
+          if (r > maxR) maxR = r;
+        }
+      }
+      const minDist = activeView === "ontology" ? 210 : 260;
+      const camDist = Math.max(minDist, maxR * 2.5);
+      graphInstance.cameraPosition(
+        { x: cx, y: cy + camDist * 0.12, z: cz + camDist },
+        { x: cx, y: cy, z: cz },
+        durationMs
+      );
+    }
+
     function renderActiveGraph() {
       if (!graphInstance || activeView === "data") return;
       const raw = graphData[activeView] || { nodes: [], links: [] };
@@ -1503,7 +1655,8 @@
 
       const visibleNodes = raw.nodes
         .filter((n) => !hiddenTypes.has(n.type))
-        .map((n) => ({ ...n }));
+        .map((n, idx) => ({ ...n, __renderIdx: idx }));
+      currentRenderedNodeCount = visibleNodes.length;
       const visibleIds = new Set(visibleNodes.map((n) => n.id));
       const visibleLinks = raw.links
         .filter((l) => {
@@ -1515,13 +1668,26 @@
           return { source: s, target: t, rel: l.rel };
         });
 
+      if (graphInstance.d3Force("charge")) {
+        graphInstance.d3Force("charge").strength(activeView === "ontology" ? -140 : -45);
+      }
+      if (graphInstance.d3Force("link")) {
+        graphInstance.d3Force("link").distance(activeView === "ontology" ? 55 : 32);
+      }
+      if (!is2DFallback && shouldAutoFit) {
+        graphInstance.cameraPosition(
+          { x: 0, y: 20, z: activeView === "ontology" ? 230 : 280 },
+          { x: 0, y: 0, z: 0 },
+          0
+        );
+      }
       graphInstance.graphData({ nodes: visibleNodes, links: visibleLinks });
       if (shouldAutoFit) {
         setTimeout(() => {
           if (shouldAutoFit && graphInstance) {
-            graphInstance.zoomToFit(450, 50);
+            fitGraphSafely(450);
           }
-        }, 200);
+        }, 650);
       }
     }
 
@@ -1650,7 +1816,7 @@
 
       const models = (state.available_models && state.available_models.length > 0)
         ? state.available_models
-        : ["openai:gpt-4.1-mini", "openai:gpt-4o-mini", "gemma:google/gemma-4-26B-A4B-it"];
+        : ["anthropic:claude-haiku-4-5-20251001", "openai:gpt-4.1-mini", "openai:gpt-4o-mini", "gemma:google/gemma-4-26B-A4B-it"];
       const sel = el("modelSelect");
       sel.replaceChildren();
       for (const m of models) {
@@ -2493,7 +2659,7 @@
         renderIngestionReport(data.ingestion_report);
         el("excelFileInput").value = "";
         uploadedForSelection = false;
-        el("fileLabelText").textContent = "Choose .xlsx workbook or .csv file(s) to upload...";
+        el("fileLabelText").textContent = "Choose .xlsx, .csv, .json, .txt, .xml, or .md file(s)...";
         el("uploadStatus").textContent = `Updated freshly from ${data.state.file_name} (${data.state.kg_nodes} KG nodes, ${data.state.kg_edges} edges).`;
       } catch (err) {
         el("uploadStatus").className = "upload-status err";
@@ -2519,10 +2685,7 @@
     el("resetCamBtn").addEventListener("click", () => {
       if (!graphInstance) return;
       shouldAutoFit = true;
-      if (graphInstance.controls && graphInstance.controls().target) {
-        graphInstance.controls().target.set(0, 0, 0);
-      }
-      graphInstance.zoomToFit(450, 50);
+      fitGraphSafely(450);
     });
     el("closeInspBtn").addEventListener("click", () => {
       el("nodeInspector").style.display = "none";
@@ -2537,6 +2700,11 @@
 
     init3DGraph();
     loadAllData();
+    window.addEventListener("beforeunload", () => {
+      if (graphInstance && typeof graphInstance._destructor === "function") {
+        try { graphInstance._destructor(); } catch (_) {}
+      }
+    });
 
     // ── MCP Database & Ontology Modal Logic ──────────────────────────────────
     const MCP_STORAGE_KEY = "ontology_mcp_db_sessions_v1";
@@ -2569,18 +2737,58 @@
     function renderMcpHistory() {
       el("mcpHistoryBtn").textContent = `History (${mcpSessions.length})`;
       const drawer = el("mcpHistoryDrawer");
+      drawer.replaceChildren();
       if (!mcpSessions.length) {
-        drawer.innerHTML = `<div style="font-size:12px; color:var(--muted);">No saved sessions yet.</div>`;
+        const empty = document.createElement("div");
+        empty.style.fontSize = "12px";
+        empty.style.color = "var(--muted)";
+        empty.textContent = "No saved sessions yet.";
+        drawer.appendChild(empty);
         return;
       }
-      drawer.innerHTML = mcpSessions.map((s) => `
-        <div style="display:flex; justify-content:space-between; align-items:center; padding:4px 6px; border-radius:6px; margin-bottom:4px; background:${s.id === mcpActiveSessionId ? "rgba(37,99,235,0.1)" : "transparent"};">
-          <button type="button" onclick="window.__selectMcpSession('${s.id}')" style="border:none; background:none; text-align:left; cursor:pointer; flex:1; font-size:12px; color:var(--text);">
-            <strong>${s.title}</strong> <span style="color:var(--muted); font-size:11px;">(${new Date(s.updatedAt).toLocaleString()})</span>
-          </button>
-          <button type="button" onclick="window.__deleteMcpSession('${s.id}')" style="border:none; background:none; cursor:pointer; color:var(--danger); font-size:11px;">Delete</button>
-        </div>
-      `).join("");
+      for (const s of mcpSessions) {
+        const row = document.createElement("div");
+        row.style.display = "flex";
+        row.style.justifyContent = "space-between";
+        row.style.alignItems = "center";
+        row.style.padding = "4px 6px";
+        row.style.borderRadius = "6px";
+        row.style.marginBottom = "4px";
+        row.style.background = s.id === mcpActiveSessionId ? "rgba(37,99,235,0.1)" : "transparent";
+
+        const selBtn = document.createElement("button");
+        selBtn.type = "button";
+        selBtn.style.border = "none";
+        selBtn.style.background = "none";
+        selBtn.style.textAlign = "left";
+        selBtn.style.cursor = "pointer";
+        selBtn.style.flex = "1";
+        selBtn.style.fontSize = "12px";
+        selBtn.style.color = "var(--text)";
+        const strong = document.createElement("strong");
+        strong.textContent = s.title || "Session";
+        selBtn.appendChild(strong);
+        const ts = document.createElement("span");
+        ts.style.color = "var(--muted)";
+        ts.style.fontSize = "11px";
+        ts.textContent = ` (${new Date(s.updatedAt).toLocaleString()})`;
+        selBtn.appendChild(ts);
+        selBtn.addEventListener("click", () => window.__selectMcpSession(s.id));
+        row.appendChild(selBtn);
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.style.border = "none";
+        delBtn.style.background = "none";
+        delBtn.style.cursor = "pointer";
+        delBtn.style.color = "var(--danger)";
+        delBtn.style.fontSize = "11px";
+        delBtn.textContent = "Delete";
+        delBtn.addEventListener("click", () => window.__deleteMcpSession(s.id));
+        row.appendChild(delBtn);
+
+        drawer.appendChild(row);
+      }
     }
 
     window.__selectMcpSession = (sid) => {
@@ -2613,20 +2821,57 @@
     function renderMcpChat() {
       el("mcpBuildOntologyBtn").style.display = mcpConnectedId ? "inline-flex" : "none";
       const box = el("mcpChatThread");
-      box.innerHTML = mcpMessages.map((m) => {
+      box.replaceChildren();
+      for (const m of mcpMessages) {
         const isUser = m.role === "user";
-        const perm = m.permissionReport ? `
-          <div style="margin-top:8px; padding:8px 10px; border:1px solid var(--border); border-radius:8px; background:var(--panel);">
-            <div style="font-weight:700; color:#059669; margin-bottom:4px;">Connected: ${m.permissionReport.databaseName} (${m.permissionReport.accessLevel.toUpperCase()})</div>
-            <div style="font-size:11px; color:var(--muted);">Privileges: ${(m.permissionReport.privileges || []).slice(0, 12).join(", ") || "Verified"}</div>
-          </div>` : "";
-        return `
-          <div style="display:flex; justify-content:${isUser ? "flex-end" : "flex-start"};">
-            <div style="max-width:85%; padding:8px 12px; border-radius:10px; font-size:12.5px; line-height:1.45; ${isUser ? "background:#0f172a; color:#ffffff;" : "background:var(--panel-2); color:var(--text); border:1px solid var(--border);"}">
-              ${formatSimpleMd(m.content)}${perm}
-            </div>
-          </div>`;
-      }).join("");
+        const wrap = document.createElement("div");
+        wrap.style.display = "flex";
+        wrap.style.justifyContent = isUser ? "flex-end" : "flex-start";
+
+        const bubble = document.createElement("div");
+        bubble.style.maxWidth = "85%";
+        bubble.style.padding = "8px 12px";
+        bubble.style.borderRadius = "10px";
+        bubble.style.fontSize = "12.5px";
+        bubble.style.lineHeight = "1.45";
+        bubble.style.whiteSpace = "pre-wrap";
+        if (isUser) {
+          bubble.style.background = "#0f172a";
+          bubble.style.color = "#ffffff";
+        } else {
+          bubble.style.background = "var(--panel-2)";
+          bubble.style.color = "var(--text)";
+          bubble.style.border = "1px solid var(--border)";
+        }
+        bubble.textContent = String(m.content || "");
+
+        if (m.permissionReport) {
+          const perm = document.createElement("div");
+          perm.style.marginTop = "8px";
+          perm.style.padding = "8px 10px";
+          perm.style.border = "1px solid var(--border)";
+          perm.style.borderRadius = "8px";
+          perm.style.background = "var(--panel)";
+
+          const pTitle = document.createElement("div");
+          pTitle.style.fontWeight = "700";
+          pTitle.style.color = "#059669";
+          pTitle.style.marginBottom = "4px";
+          pTitle.textContent = `Connected: ${m.permissionReport.databaseName} (${String(m.permissionReport.accessLevel || "").toUpperCase()})`;
+          perm.appendChild(pTitle);
+
+          const pPriv = document.createElement("div");
+          pPriv.style.fontSize = "11px";
+          pPriv.style.color = "var(--muted)";
+          pPriv.textContent = `Privileges: ${(m.permissionReport.privileges || []).slice(0, 12).join(", ") || "Verified"}`;
+          perm.appendChild(pPriv);
+
+          bubble.appendChild(perm);
+        }
+
+        wrap.appendChild(bubble);
+        box.appendChild(wrap);
+      }
       box.scrollTop = box.scrollHeight;
       renderMcpHistory();
     }
@@ -2652,8 +2897,24 @@
         if (mcpMessages.length === 1 && mcpMessages[0].role === "assistant") {
           mcpMessages[0].content = mcpGreeting;
         }
-        el("mcpDbChips").innerHTML = `<span style="font-size:11.5px; color:var(--muted); font-weight:600;">Available DBs:</span>` +
-          mcpCatalog.map((d) => `<button type="button" class="btn btn-xs" onclick="document.getElementById('mcpChatInput').value='${d.examplePrompt.replace(/'/g, "\\'")}'">${d.shortLabel}</button>`).join("");
+        const chipsEl = el("mcpDbChips");
+        chipsEl.replaceChildren();
+        const lbl = document.createElement("span");
+        lbl.style.fontSize = "11.5px";
+        lbl.style.color = "var(--muted)";
+        lbl.style.fontWeight = "600";
+        lbl.textContent = "Available DBs:";
+        chipsEl.appendChild(lbl);
+        for (const d of mcpCatalog) {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = "btn btn-xs";
+          b.textContent = d.shortLabel;
+          b.addEventListener("click", () => {
+            el("mcpChatInput").value = d.examplePrompt || "";
+          });
+          chipsEl.appendChild(b);
+        }
         renderMcpChat();
       } catch {}
     }

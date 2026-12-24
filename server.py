@@ -137,6 +137,7 @@ def _state_payload():
         "pending_file_names": [os.path.basename(p) for p in pending],
         "llm_model": engine.LLM_MODEL,
         "available_models": list(engine.ALLOWED_MODELS),
+        "anthropic_configured": engine.is_anthropic_configured(),
         "openai_configured": engine.is_openai_configured(),
         "embed_model": engine.EMBED_MODEL,
         "tables": {name: int(len(df)) for name, df in dfs.items()},
@@ -168,7 +169,10 @@ def _serialize_df_rows(df: pd.DataFrame) -> list[list]:
 
 @app.get("/")
 def index():
-    return FileResponse(os.path.join(STATIC_DIR, "index.html"))
+    return FileResponse(
+        os.path.join(STATIC_DIR, "index.html"),
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+    )
 
 
 @app.get("/api/state")
@@ -299,10 +303,12 @@ async def upload_excel(
     saved_paths = []
     saved_names = []
     for f in incoming:
-        if not f.filename or not f.filename.lower().endswith((".xlsx", ".xls", ".csv")):
+        if not f.filename or not f.filename.lower().endswith(
+            (".xlsx", ".xls", ".csv", ".json", ".txt", ".xml", ".md", ".markdown")
+        ):
             raise HTTPException(
                 status_code=400,
-                detail="Please upload Excel (.xlsx, .xls) or CSV (.csv) files.",
+                detail="Supported formats: .xlsx, .xls, .csv, .json, .txt, .xml, .md, .markdown",
             )
         safe_name = os.path.basename(f.filename)
         dest_path = os.path.join(UPLOAD_DIR, safe_name)
