@@ -1022,6 +1022,7 @@
           </select>
         </label>
         <span class="pill">KG: <strong id="statKG">-</strong></span>
+        <span id="ingestTokenPill" class="pill" style="display:none;" title="Schema + Ontology + KG Build Tokens">Build Tokens: <strong id="statBuildTokens">-</strong></span>
         <button id="openMcpDbModalBtn" class="btn btn-sm" type="button">MCP Database</button>
         <button id="openUploadModalBtn" class="btn btn-sm" type="button">Upload Workbook</button>
         <button id="toggleDeckBtn" class="btn btn-deck btn-sm" type="button">Ontology &amp; KG 3D</button>
@@ -1751,6 +1752,15 @@
       }
     }
 
+    async function readJsonSafe(res) {
+      const text = await res.text();
+      try {
+        return JSON.parse(text);
+      } catch {
+        throw new Error(text || `HTTP ${res.status}`);
+      }
+    }
+
     async function loadDataSheet(tableName) {
       if (!tableName) return;
       activeTableName = tableName;
@@ -1759,7 +1769,7 @@
       const grid = el("dataSheetGrid");
       try {
         const res = await fetch(`/api/table/${encodeURIComponent(tableName)}?limit=200`);
-        const data = await res.json();
+        const data = await readJsonSafe(res);
         if (!res.ok) throw new Error(data.detail || "Failed to load table");
 
         el("sheetRowBadge").textContent = `Showing ${data.rows.length} of ${data.total_rows} rows`;
@@ -2273,7 +2283,7 @@
         h.className = "sub-header";
         const t = document.createElement("span");
         t.className = "sub-title";
-        t.textContent = "Generated SQL Query";
+        t.textContent = "Executed SQL Query";
         h.appendChild(t);
         sqlBox.appendChild(h);
 
@@ -2490,7 +2500,9 @@
         dh.className = "sub-header";
         const dt = document.createElement("span");
         dt.className = "sub-title";
-        dt.textContent = "Generated PostgreSQL DDL";
+        const eng = String(report.db_engine || "postgresql").toLowerCase();
+        const ddlLabels = { postgresql: "PostgreSQL", mysql: "MySQL", mssql: "MSSQL (T-SQL)", oracle: "Oracle", sqlite: "SQLite" };
+        dt.textContent = `Generated ${ddlLabels[eng] || (report.db_engine || "SQL")} DDL`;
         dh.appendChild(dt);
         ddlSec.appendChild(dh);
 
@@ -2501,8 +2513,19 @@
         area.appendChild(ddlSec);
       }
 
-      // Ingestion Token Usage Breakdown
       if (report.token_usage && typeof report.token_usage === "object") {
+        const ontU = report.token_usage.ontology_builder || {};
+        const kgU = report.token_usage.kg_builder || {};
+        const totU = report.token_usage.total || {};
+        const pill = el("ingestTokenPill");
+        const pillText = el("statBuildTokens");
+        if (pill && pillText) {
+          pillText.textContent =
+            `Ont ${Number(ontU.input_tokens || 0).toLocaleString()}in/${Number(ontU.output_tokens || 0).toLocaleString()}out · ` +
+            `KG ${Number(kgU.input_tokens || 0).toLocaleString()}in/${Number(kgU.output_tokens || 0).toLocaleString()}out` +
+            ` (Tot ${Number(totU.total_tokens || 0).toLocaleString()})`;
+          pill.style.display = "inline-flex";
+        }
         const ingStages = [
           ["schema_profiler", "Schema Profiler"],
           ["ontology_builder", "Ontology Builder"],
@@ -2573,7 +2596,7 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ question: q, model: selectedModel }),
         });
-        const data = await res.json();
+        const data = await readJsonSafe(res);
         if (!res.ok) throw new Error(data.detail || "Request failed");
         stopProcessingAnimation();
         renderAnswer(data);
@@ -2614,7 +2637,7 @@
       }
       try {
         const res = await fetch("/api/upload", { method: "POST", body: formData });
-        const data = await res.json();
+        const data = await readJsonSafe(res);
         if (!res.ok) throw new Error(data.detail || "Upload failed");
         uploadedForSelection = true;
         el("uploadStatus").textContent = data.message;
@@ -2646,7 +2669,7 @@
       el("uploadStatus").textContent = "Running Agentic Schema Profiler + Parallel Ontology & KG Sub-Agents...";
       try {
         const res = await fetch("/api/update", { method: "POST" });
-        const data = await res.json();
+        const data = await readJsonSafe(res);
         if (!res.ok) throw new Error(data.detail || "Update failed");
         focusNodeIds.clear();
         highlightedSet.clear();
@@ -2953,10 +2976,13 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ integrationId }),
         });
-        const ontData = await res.json();
+        const ontData = await readJsonSafe(res);
         if (!res.ok) throw new Error(ontData.detail || "Ontology build failed");
         applyOntologyUpdateFromDb(ontData);
         await loadAllData();
+        if (ontData.ingestion_report) {
+          renderIngestionReport(ontData.ingestion_report);
+        }
         mcpMessages.push({
           role: "assistant",
           content: ontData.summary || "Ontology & Knowledge Graph updated from database!",
@@ -2964,7 +2990,13 @@
         saveMcpSession();
         renderMcpChat();
         if (el("askStatus")) {
-          el("askStatus").textContent = `Connected to ${dbLabel || integrationId} — Ontology & KG ready (${ontData.kg_nodes ?? 0} nodes)`;
+          const tu = ontData.token_usage || {};
+          const oU = tu.ontology_builder || {};
+          const kU = tu.kg_builder || {};
+          const tokTxt = ontData.token_usage
+            ? ` · Ont ${Number(oU.input_tokens || 0).toLocaleString()}in/${Number(oU.output_tokens || 0).toLocaleString()}out · KG ${Number(kU.input_tokens || 0).toLocaleString()}in/${Number(kU.output_tokens || 0).toLocaleString()}out`
+            : "";
+          el("askStatus").textContent = `Connected to ${dbLabel || integrationId} — Ontology & KG ready (${ontData.kg_nodes ?? 0} nodes)${tokTxt}`;
         }
         el("mcpDbModal").close();
       } catch (err) {
@@ -3001,7 +3033,7 @@
             history: mcpMessages.slice(-20).map((m) => ({ role: m.role, content: m.content })),
           }),
         });
-        const data = await res.json();
+        const data = await readJsonSafe(res);
         if (!res.ok) throw new Error(data.detail || "Request failed");
         if (data.status === "connected") {
           mcpDraftId = null;
