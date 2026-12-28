@@ -9,7 +9,7 @@ import re
 import time
 import uuid
 from typing import Any, Callable, Optional
-from urllib.parse import urlparse, unquote
+from urllib.parse import parse_qs, unquote, urlparse
 
 import pandas as pd
 
@@ -174,7 +174,8 @@ def _parse_uri(text: str) -> dict[str, Any]:
         )
         if not engine:
             return {}
-        return {
+        qs = {k.lower(): v[0] for k, v in parse_qs(parsed.query).items() if v}
+        out = {
             "engine": engine,
             "connectionUri": uri,
             "host": parsed.hostname,
@@ -183,6 +184,11 @@ def _parse_uri(text: str) -> dict[str, Any]:
             "username": unquote(parsed.username) if parsed.username else None,
             "password": unquote(parsed.password) if parsed.password else None,
         }
+        if qs.get("sslmode"):
+            out["sslmode"] = qs["sslmode"]
+        elif qs.get("ssl") in ("1", "true", "require"):
+            out["sslmode"] = "require"
+        return out
     except Exception:
         return {}
 
@@ -352,30 +358,67 @@ def _classify_access_level(privileges: list[str], is_superuser: bool) -> str:
 
 # ── Unified Dialect Drivers & Permission Inspection ──────────────────────────
 
+def _is_local_host(host: str | None) -> bool:
+    h = (host or "").strip().lower()
+    return h in ("", "localhost", "127.0.0.1", "::1")
+
+
 def _open_pg(conn: dict[str, Any]):
+    host = conn.get("host", "localhost")
+    port = int(conn.get("port") or 5432)
+    dbname = conn.get("database", "postgres")
+    user = conn.get("username", "postgres")
+    password = conn.get("password", "")
+    sslmode = conn.get("sslmode") or "prefer"
+    uri = conn.get("connectionUri")
+
+    def _try_connect(mode: str):
+        try:
+            import psycopg
+            if uri and "sslmode=" in uri.lower():
+                return psycopg.connect(uri, connect_timeout=10, autocommit=True), "psycopg"
+            return psycopg.connect(
+                host=host,
+                port=port,
+                dbname=dbname,
+                user=user,
+                password=password,
+                sslmode=mode,
+                connect_timeout=10,
+                autocommit=True,
+            ), "psycopg"
+        except ImportError:
+            import psycopg2
+            if uri and "sslmode=" in uri.lower():
+                c = psycopg2.connect(uri, connect_timeout=10)
+            else:
+                c = psycopg2.connect(
+                    host=host,
+                    port=port,
+                    dbname=dbname,
+                    user=user,
+                    password=password,
+                    sslmode=mode,
+                    connect_timeout=10,
+                )
+            c.autocommit = True
+            return c, "psycopg2"
+
     try:
-        import psycopg
-        return psycopg.connect(
-            host=conn.get("host", "localhost"),
-            port=int(conn.get("port") or 5432),
-            dbname=conn.get("database", "postgres"),
-            user=conn.get("username", "postgres"),
-            password=conn.get("password", ""),
-            connect_timeout=10,
-            autocommit=True,
-        ), "psycopg"
-    except ImportError:
-        import psycopg2
-        c = psycopg2.connect(
-            host=conn.get("host", "localhost"),
-            port=int(conn.get("port") or 5432),
-            dbname=conn.get("database", "postgres"),
-            user=conn.get("username", "postgres"),
-            password=conn.get("password", ""),
-            connect_timeout=10,
-        )
-        c.autocommit = True
-        return c, "psycopg2"
+        return _try_connect(sslmode)
+    except Exception as exc:
+        # Cloud DBs (RDS, Neon, Supabase, Azure, Render) often require SSL
+        if not _is_local_host(host) and sslmode != "require" and "password authentication failed" not in str(exc).lower():
+            try:
+                return _try_connect("require")
+            except Exception:
+                pass
+        if _is_local_host(host):
+            raise RuntimeError(
+                f"{exc}. Note: 'localhost' refers to the server hosting this app — "
+                "if your database is on another machine or cloud provider, use its reachable IP/hostname or connection URL."
+            ) from exc
+        raise
 
 
 def _open_mssql(conn: dict[str, Any]):
