@@ -1173,6 +1173,17 @@
           <span class="sub-title">Active Workbook Tables</span>
           <span id="tableSummary" style="font-size:11.5px; color:var(--muted);"></span>
         </div>
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin-bottom:10px;">
+          <label for="uploadModelSelect" style="font-size:12px; font-weight:600; color:var(--text-2); display:flex; align-items:center; gap:8px;">
+            Ontology &amp; KG Build Model:
+            <select id="uploadModelSelect" class="model-select" aria-label="Select Ontology and KG Build Model">
+              <option value="anthropic:claude-haiku-4-5-20251001">Claude Haiku 4.5 (Anthropic API)</option>
+              <option value="gemma:google/gemma-4-26B-A4B-it">Gemma 4 26B (Cloud vLLM)</option>
+              <option value="openai:gpt-4.1-mini">OpenAI (gpt-4.1-mini)</option>
+            </select>
+          </label>
+          <span id="uploadModelHint" style="font-size:11.5px; color:var(--muted);">Used for Ontology, KG &amp; Suggested Questions</span>
+        </div>
         <div class="upload-row">
           <label class="file-label">
             <input id="excelFileInput" type="file" accept=".xlsx,.xls,.csv,.json,.txt,.xml,.md,.markdown" multiple />
@@ -2452,6 +2463,14 @@
       sb.className = "item-tag";
       sb.textContent = report.storage_backend || "SQLite";
       sh.appendChild(sb);
+      const buildModelUsed = report.model_used || report.model_choice || (report.subagent_ontology && report.subagent_ontology.model) || (report.subagent_kg && report.subagent_kg.model);
+      if (buildModelUsed) {
+        const mb = document.createElement("span");
+        mb.className = "item-tag";
+        mb.style.marginLeft = "6px";
+        mb.textContent = `Build Model: ${MODEL_LABELS[buildModelUsed] || buildModelUsed}`;
+        sh.appendChild(mb);
+      }
       schemaSec.appendChild(sh);
 
       if (report.schema_summary && report.schema_summary.length > 0) {
@@ -2631,9 +2650,10 @@
       const files = Array.from(el("excelFileInput").files || []);
       if (files.length === 0) return false;
       const names = files.map((f) => f.name).join(", ");
+      const buildModel = el("uploadModelSelect") ? el("uploadModelSelect").value : "anthropic:claude-haiku-4-5-20251001";
       el("fileLabelText").textContent = `Selected (${files.length}): ${names}`;
       el("uploadStatus").className = "upload-status";
-      el("uploadStatus").textContent = `Uploading ${names}...`;
+      el("uploadStatus").textContent = `Uploading ${names} (Build Model: ${MODEL_LABELS[buildModel] || buildModel})...`;
       isUploading = true;
       uploadedForSelection = false;
       el("updateBtn").disabled = true;
@@ -2641,6 +2661,7 @@
       for (const f of files) {
         formData.append("files", f);
       }
+      formData.append("model_choice", buildModel);
       try {
         const res = await fetch("/api/upload", { method: "POST", body: formData });
         const data = await readJsonSafe(res);
@@ -2659,6 +2680,12 @@
       }
     }
 
+    el("uploadModelSelect").addEventListener("change", () => {
+      uploadedForSelection = false;
+      const buildModel = el("uploadModelSelect").value;
+      el("uploadModelHint").textContent = `Selected: ${MODEL_LABELS[buildModel] || buildModel}`;
+    });
+
     el("excelFileInput").addEventListener("change", async () => {
       uploadedForSelection = false;
       await uploadSelectedFiles();
@@ -2670,11 +2697,16 @@
         const ok = await uploadSelectedFiles();
         if (!ok) return;
       }
+      const buildModel = el("uploadModelSelect") ? el("uploadModelSelect").value : "anthropic:claude-haiku-4-5-20251001";
       el("updateBtn").disabled = true;
       el("uploadStatus").className = "upload-status";
-      el("uploadStatus").textContent = "Running Agentic Schema Profiler + Parallel Ontology & KG Sub-Agents...";
+      el("uploadStatus").textContent = `Running Agentic Schema Profiler + Parallel Ontology & KG Sub-Agents (${MODEL_LABELS[buildModel] || buildModel})...`;
       try {
-        const res = await fetch("/api/update", { method: "POST" });
+        const res = await fetch("/api/update", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model_choice: buildModel }),
+        });
         const data = await readJsonSafe(res);
         if (!res.ok) throw new Error(data.detail || "Update failed");
         focusNodeIds.clear();

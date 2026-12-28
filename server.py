@@ -5,7 +5,7 @@ import shutil
 import importlib.util
 from typing import Optional
 import pandas as pd
-from fastapi import FastAPI, File, UploadFile, HTTPException, Request
+from fastapi import FastAPI, File, Form, UploadFile, HTTPException, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -33,6 +33,7 @@ STATE = {
     "excel_path": engine.DEFAULT_EXCEL_PATH,
     "source_paths": [engine.DEFAULT_EXCEL_PATH],
     "pending_upload_paths": [],
+    "pending_model_choice": None,
     "dfs": None,
     "records": None,
     "vectors": None,
@@ -42,13 +43,19 @@ STATE = {
 }
 
 
-def _refresh_state(sources, use_agents: bool = False, saved_custom_ontology=None, saved_sample_questions=None):
+def _refresh_state(
+    sources,
+    use_agents: bool = False,
+    saved_custom_ontology=None,
+    saved_sample_questions=None,
+    model_choice: Optional[str] = None,
+):
     paths = [sources] if isinstance(sources, str) else list(sources)
     ingestion_report = None
     custom_ontology = saved_custom_ontology
     if use_agents:
         dfs, records, vectors, G, custom_ontology, ingestion_report = engine.load_workbook_with_agents(
-            paths, engine.DB_PATH
+            paths, engine.DB_PATH, model_choice=model_choice
         )
     else:
         dfs, records, vectors = engine.load_workbook(paths, engine.DB_PATH)
@@ -124,6 +131,7 @@ class ModelRequest(BaseModel):
 
 class UpdateRequest(BaseModel):
     excel_path: Optional[str] = None
+    model_choice: Optional[str] = None
 
 
 def _state_payload():
@@ -310,10 +318,18 @@ def get_kg_graph():
 async def upload_excel(
     files: Optional[list[UploadFile]] = File(None),
     file: Optional[UploadFile] = File(None),
+    model_choice: Optional[str] = Form(None),
 ):
     incoming = list(files or []) + ([file] if file else [])
     if not incoming:
         raise HTTPException(status_code=400, detail="No files provided.")
+
+    resolved_mc = None
+    if model_choice and model_choice.strip():
+        try:
+            resolved_mc = engine.resolve_model_choice(model_choice)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     saved_paths = []
     saved_names = []
@@ -333,11 +349,13 @@ async def upload_excel(
         saved_names.append(safe_name)
 
     STATE["pending_upload_paths"] = saved_paths
+    STATE["pending_model_choice"] = resolved_mc
     joined_names = ", ".join(saved_names)
     return {
         "status": "uploaded",
         "pending_file_name": joined_names,
         "pending_file_names": saved_names,
+        "model_choice": resolved_mc,
         "message": f"Uploaded '{joined_names}'. Click 'Update Ontology & KG' to process and rebuild.",
     }
 
@@ -351,13 +369,22 @@ def update_ontology_and_kg(req: Optional[UpdateRequest] = None):
     else:
         target_paths = list(STATE.get("source_paths") or [STATE["excel_path"]])
 
+    raw_mc = (req.model_choice if req and req.model_choice else None) or STATE.get("pending_model_choice")
+    resolved_mc = None
+    if raw_mc:
+        try:
+            resolved_mc = engine.resolve_model_choice(raw_mc)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
     try:
-        ingestion_report = _refresh_state(target_path, use_agents=True)
+        ingestion_report = _refresh_state(target_paths, use_agents=True, model_choice=resolved_mc)
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
-    STATE["pending_upload_path"] = None
+    STATE["pending_upload_paths"] = []
+    STATE["pending_model_choice"] = None
     return {
         "status": "updated",
         "state": _state_payload(),

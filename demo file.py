@@ -204,13 +204,30 @@ def _local_hash_embeddings(texts: list[str], dim: int = 768) -> np.ndarray:
     return vecs / norms
 
 
-def embed_texts(texts: list[str]) -> np.ndarray:
-    """Compute L2-normalized embeddings via Ollama, OpenAI fallback, or local hashing."""
+def resolve_model_choice(model_choice: str = None) -> str:
+    """Resolve short aliases ('claude', 'openai', 'gemma') or full model IDs to a canonical model string."""
+    if not model_choice or not str(model_choice).strip():
+        return LLM_MODEL
+    mc = str(model_choice).strip()
+    low = mc.lower()
+    if low == "claude" or low.startswith("anthropic:"):
+        return mc if low.startswith("anthropic:") else f"anthropic:{ANTHROPIC_MODEL}"
+    if low == "openai" or low.startswith("openai:"):
+        return mc if low.startswith("openai:") else "openai:gpt-4.1-mini"
+    if low == "gemma" or low.startswith("gemma:"):
+        return mc if low.startswith("gemma:") else f"gemma:{LOCAL_LLM_MODEL}"
+    if mc in ALLOWED_MODELS:
+        return mc
+    raise ValueError(f"Unsupported model_choice '{mc}'. Allowed: claude, openai, gemma, or {list(ALLOWED_MODELS)}")
+
+
+def embed_texts(texts: list[str], allow_openai: bool = False) -> np.ndarray:
+    """Compute L2-normalized embeddings via Ollama or local hashing (OpenAI only when allow_openai=True)."""
     global _OLLAMA_REACHABLE
     if not texts:
         return np.zeros((0, 768), dtype=np.float64)
 
-    prefer_openai = os.getenv("EMBED_PROVIDER", "").strip().lower() == "openai"
+    prefer_openai = allow_openai or (os.getenv("EMBED_PROVIDER", "").strip().lower() == "openai")
     if not prefer_openai and _OLLAMA_REACHABLE is not False:
         try:
             resp = ollama_client.embeddings.create(model=EMBED_MODEL, input=texts)
@@ -222,12 +239,15 @@ def embed_texts(texts: list[str]) -> np.ndarray:
         except Exception:
             _OLLAMA_REACHABLE = False
 
-    if is_openai_configured():
-        resp = _get_openai_client().embeddings.create(model=OPENAI_EMBED_MODEL, input=texts)
-        vecs = np.array([item.embedding for item in resp.data], dtype=np.float64)
-        norms = np.linalg.norm(vecs, axis=1, keepdims=True)
-        norms = np.where(norms == 0, 1.0, norms)
-        return vecs / norms
+    if allow_openai and is_openai_configured():
+        try:
+            resp = _get_openai_client().embeddings.create(model=OPENAI_EMBED_MODEL, input=texts)
+            vecs = np.array([item.embedding for item in resp.data], dtype=np.float64)
+            norms = np.linalg.norm(vecs, axis=1, keepdims=True)
+            norms = np.where(norms == 0, 1.0, norms)
+            return vecs / norms
+        except Exception:
+            pass
 
     return _local_hash_embeddings(texts)
 
@@ -238,10 +258,10 @@ def _call_agent_llm_with_usage(
     model: str = None,
     num_predict: int = 800,
 ) -> tuple[dict, dict]:
-    """Call ingestion agent LLM (OpenAI / vLLM / Ollama) and return (parsed_json, usage_with_model)."""
+    """Call ingestion agent LLM (Anthropic / OpenAI / vLLM / Ollama) without leaking to OpenAI when Claude/Gemma is chosen."""
     global _OLLAMA_REACHABLE
     target_model = model or LLM_MODEL
-    if target_model.startswith("openai:") or target_model.startswith("gemma:"):
+    if target_model.startswith("anthropic:") or target_model.startswith("openai:") or target_model.startswith("gemma:"):
         res, usage = _call_llm_with_usage(system_prompt, user_prompt, model=target_model, num_predict=num_predict)
         return res, {**usage, "model": target_model}
 
@@ -253,12 +273,7 @@ def _call_agent_llm_with_usage(
         except Exception:
             _OLLAMA_REACHABLE = False
 
-    if is_openai_configured():
-        fallback_model = LLM_MODEL if LLM_MODEL.startswith("openai:") else "openai:gpt-4o-mini"
-        res, usage = _call_llm_with_usage(system_prompt, user_prompt, model=fallback_model, num_predict=num_predict)
-        return res, {**usage, "model": fallback_model}
-
-    raise RuntimeError("Neither Ollama nor OpenAI is available.")
+    raise RuntimeError(f"Model '{target_model}' is unavailable and Ollama is unreachable.")
 
 
 def _call_agent_llm(system_prompt: str, user_prompt: str, num_predict: int = 800) -> dict:
@@ -500,7 +515,7 @@ def _parse_xml_to_dfs(raw_text: str, stem: str) -> dict[str, pd.DataFrame]:
     return {}
 
 
-def _read_sources_to_dfs(sources) -> tuple[dict[str, pd.DataFrame], list[dict]]:
+def _read_sources_to_dfs(sources, model: str = None) -> tuple[dict[str, pd.DataFrame], list[dict]]:
     """Read .xlsx/.xls/.csv/.json/.txt/.xml/.md/.markdown files into {table_name: DataFrame} and eval_questions."""
     paths = [sources] if isinstance(sources, str) else list(sources)
     dfs: dict[str, pd.DataFrame] = {}
@@ -548,7 +563,7 @@ def _read_sources_to_dfs(sources) -> tuple[dict[str, pd.DataFrame], list[dict]]:
             except Exception:
                 pass
             if not parsed:
-                for tname, rows in _llm_structure_text_to_tables(raw_text, stem, ext).items():
+                for tname, rows in _llm_structure_text_to_tables(raw_text, stem, ext, model=model).items():
                     dfs[_sanitize_table_name(tname, dfs)] = pd.DataFrame(rows)
         elif ext == ".xml":
             with open(path, "r", encoding="utf-8", errors="replace") as f:
@@ -590,7 +605,7 @@ def _read_sources_to_dfs(sources) -> tuple[dict[str, pd.DataFrame], list[dict]]:
             except Exception:
                 pass
             if not parsed:
-                for tname, rows in _llm_structure_text_to_tables(raw_text, stem, ext).items():
+                for tname, rows in _llm_structure_text_to_tables(raw_text, stem, ext, model=model).items():
                     dfs[_sanitize_table_name(tname, dfs)] = pd.DataFrame(rows)
 
     return dfs, sample_questions
@@ -1271,14 +1286,10 @@ def _subagent_kg_builder(
     }, usage, kg_spec
 
 
-def load_workbook_with_agents(excel_path: str = DEFAULT_EXCEL_PATH, db_path: str = DB_PATH):
-    """Intelligent 3-stage upload & update pipeline (Anthropic Haiku 4.5 default when configured, else OpenAI, else vLLM Gemma)."""
-    ingest_model = (
-        f"anthropic:{ANTHROPIC_MODEL}"
-        if is_anthropic_configured()
-        else ("openai:gpt-4.1-mini" if is_openai_configured() else f"gemma:{LOCAL_LLM_MODEL}")
-    )
-    dfs, _ = _read_sources_to_dfs(excel_path)
+def load_workbook_with_agents(excel_path: str = DEFAULT_EXCEL_PATH, db_path: str = DB_PATH, model_choice: str = None):
+    """Intelligent 3-stage upload & update pipeline using the chosen model (Claude Haiku 4.5 default when configured)."""
+    ingest_model = resolve_model_choice(model_choice)
+    dfs, _ = _read_sources_to_dfs(excel_path, model=ingest_model)
     overlaps = _detect_overlapping_columns(dfs)
 
     # Stage 1: Schema Profiler & PostgreSQL DDL Generator
@@ -1303,7 +1314,7 @@ def load_workbook_with_agents(excel_path: str = DEFAULT_EXCEL_PATH, db_path: str
     custom_ontology.append({"id": "__kg_spec__", "kind": "kg_spec", "kg_spec": kg_spec})
 
     # Stage 3: Re-embed all ontology cards & notes
-    vectors = embed_texts([r[3] for r in records])
+    vectors = embed_texts([r[3] for r in records], allow_openai=ingest_model.startswith("openai:"))
 
     total_usage = _sum_usage(profiler_usage, ont_usage, kg_usage)
     token_usage = {
@@ -1314,6 +1325,7 @@ def load_workbook_with_agents(excel_path: str = DEFAULT_EXCEL_PATH, db_path: str
     }
 
     ingestion_report = {
+        "model_used": ingest_model,
         "postgres_ddl": postgres_ddl,
         "schema_summary": schema_summary,
         "subagent_ontology": ont_report,
@@ -1584,13 +1596,15 @@ def retrieve_context(
     k_tables: int = 8,
     k_rules: int = 4,
     k_notes: int = 4,
+    model: str = None,
 ):
-    q_vec = embed_texts([question])[0]
+    allow_openai = bool((model or LLM_MODEL).startswith("openai:"))
+    q_vec = embed_texts([question], allow_openai=allow_openai)[0]
     if not records or vectors is None or len(vectors) == 0:
         tables_rows, rules_rows, notes_rows = [], [], []
     else:
         if vectors.ndim != 2 or vectors.shape[1] != q_vec.shape[0]:
-            vectors = embed_texts([r[3] for r in records])
+            vectors = embed_texts([r[3] for r in records], allow_openai=allow_openai)
         scores = np.einsum("ij,j->i", vectors, q_vec)
 
         tables_rows = _top_by_kind(records, scores, "table", k_tables)
@@ -2247,7 +2261,7 @@ def ask(
     zero_usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
 
     vec_ontology, notes_slice, kg_facts, kg_node_ids, entities = retrieve_context(
-        question, records, vectors, G
+        question, records, vectors, G, model=target_model
     )
     table_cols_map = _get_all_table_columns(records, dfs=dfs, db_path=db_path)
     all_tables_by_id = {r[0]: r for r in records if r[1] == "table"}
