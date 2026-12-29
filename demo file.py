@@ -1400,19 +1400,19 @@ def _build_custom_kg(
                 for k, v in r.items()
             }
             lbl = str(r[label_col]).strip() if not _is_sentinel_or_null(r[label_col]) else val_str
-            node_attrs = dict(
-                type=node_type,
-                label=lbl,
-                table=sheet,
-                orig_col=str(id_col),
-                full_form=str(id_sem.get("full_form") or lbl),
-                meaning=str(id_sem.get("meaning") or f"{node_type} record {lbl} from table {sheet}."),
-                description=f"{node_type} row from {sheet} ({id_col}={val_str}).",
-                context=f"Source table: {sheet} (column {id_col}).",
-                what_it_does=f"Represents a {node_type} entity row in {sheet}.",
-                confidence=int(id_sem.get("confidence", 85)),
+            node_attrs = {
                 **props,
-            )
+                "type": node_type,
+                "label": lbl,
+                "table": sheet,
+                "orig_col": str(id_col),
+                "full_form": str(id_sem.get("full_form") or lbl),
+                "meaning": str(id_sem.get("meaning") or f"{node_type} record {lbl} from table {sheet}."),
+                "description": f"{node_type} row from {sheet} ({id_col}={val_str}).",
+                "context": f"Source table: {sheet} (column {id_col}).",
+                "what_it_does": f"Represents a {node_type} entity row in {sheet}.",
+                "confidence": int(id_sem.get("confidence", 85)),
+            }
             G.add_node(nid, **node_attrs)
             row_node_ids[(sheet, idx)] = nid
 
