@@ -862,6 +862,13 @@ def _load_storage_backend(dfs: dict, db_path: str, postgres_ddl: str) -> str:
             pass
 
     conn = sqlite3.connect(db_path)
+    cur = conn.cursor()
+    cur.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    existing_tbls = [r[0] for r in cur.fetchall()]
+    for old_t in existing_tbls:
+        if old_t not in dfs and old_t not in ("chat_sessions", "chat_messages"):
+            cur.execute(f'DROP TABLE IF EXISTS "{old_t}"')
+    conn.commit()
     for sheet, df in dfs.items():
         df.to_sql(sheet, conn, if_exists="replace", index=False)
     conn.close()
@@ -994,7 +1001,32 @@ def _score_column_confidence(
             parsed_conf = None
 
     if parsed_conf is None:
-        parsed_conf = 50 if ff.lower() != col_s.lower() else 35
+        is_dead_p = bool(profile.get("is_dead_column", False))
+        real_c = int(profile.get("real_non_null_count", 0))
+        norm_d = int(profile.get("normalized_distinct", 0))
+        name_words = [w for w in re.split(r"[_\s]+", col_s) if w]
+        is_descriptive = (len(name_words) >= 2 and all(len(w) >= 2 for w in name_words) and not col_s.isupper()) or (
+            len(col_s) >= 7 and not col_s.isupper()
+        )
+        if is_dead_p:
+            parsed_conf = 90 if len(col_s) == 1 else 55
+        elif is_descriptive:
+            parsed_conf = 82 if ff.lower() == col_s.lower() else 88
+            if real_c >= 50:
+                parsed_conf += 5
+            if 1 < norm_d <= 25:
+                parsed_conf += 3
+        else:
+            parsed_conf = 74 if ff.lower() != col_s.lower() else 58
+            if real_c >= 50:
+                parsed_conf += 6
+            if 1 < norm_d <= 25:
+                parsed_conf += 4
+            if len(col_s) <= 2:
+                parsed_conf -= 15
+        if (meaning.startswith("Column ") or len(meaning) < 12) and not is_descriptive:
+            parsed_conf -= 10
+        parsed_conf = max(25, min(95, parsed_conf))
         conf_source = "fallback"
 
     reason = (llm_reason or "").strip()
@@ -1017,7 +1049,7 @@ def _score_column_confidence(
             reason = "Single-letter column with zero real values; classified as unused column."
         return parsed_conf, reason, conf_source
 
-    if ff.lower() == col_s.lower() and (len(col_s) <= 5 or "_" in col_s or col_s.isupper()):
+    if ff.lower() == col_s.lower() and (len(col_s) <= 5 or col_s.isupper()):
         cap(45, "Short/opaque column name was echoed without semantic expansion.")
 
     if re.match(r"(?:^|_)(?:weight|col|field|attr|val|var|flag|code|id|num|metric|score|ind|cat|type|ref|f|c)_?\d+$", col_s, re.I) or re.match(r"^[a-zA-Z]{1,2}\d*$", col_s):
@@ -1030,7 +1062,7 @@ def _score_column_confidence(
         elif real_cnt < 5 or raw_dist <= 2 or (top_vals and all(re.match(r"^[\d.\-]+$", str(v)) for v in top_vals)):
             cap(72, "Opaque acronym column with sparse or numeric-only sample values.")
 
-    if meaning.startswith("Column ") or len(meaning) < 12:
+    if conf_source == "llm" and (meaning.startswith("Column ") or len(meaning) < 12):
         cap(40, "Generic placeholder meaning requires human clarification.")
 
     if not reason:
@@ -1088,6 +1120,35 @@ def _subagent_ontology_builder(
             for tname, cmap in raw_cs.items():
                 if isinstance(cmap, dict):
                     llm_col_semantics[str(tname)] = cmap
+        # Batch any remaining tables/columns not covered by the first call (prevents truncation on wide workbooks)
+        for tname, df in dfs.items():
+            covered = set(llm_col_semantics.get(tname, {}).keys())
+            missing_cols = [str(c) for c in df.columns if str(c) not in covered]
+            for start_i in range(0, len(missing_cols), 25):
+                chunk = missing_cols[start_i:start_i + 25]
+                if not chunk:
+                    continue
+                sub_df = df[chunk]
+                sub_prof = _compute_column_profile(sub_df, chunk)
+                sub_rows = _extract_smart_sample_rows(sub_df, max_rows=3)
+                b_usr = json.dumps({
+                    "table": tname,
+                    "columns": chunk,
+                    "column_stats": {c: {"top_values": sub_prof[c]["top_values"][:4], "is_dead": sub_prof[c]["is_dead_column"]} for c in chunk},
+                    "sample_rows": sub_rows,
+                }, default=str)
+                b_sys = (
+                    "Infer column_semantics for these columns. Return ONLY valid JSON: "
+                    '{"column_semantics": {"' + tname + '": {"col": {"full_form": str, "is_short_form": bool, "meaning": str, "synonyms": [str], "confidence": int, "confidence_reason": str}}}}.'
+                )
+                try:
+                    b_resp, b_u = _call_agent_llm_with_usage(b_sys, b_usr, model=ingest_model, num_predict=1400)
+                    usage = {**_sum_usage(usage, b_u), "model": usage.get("model", ingest_model)}
+                    b_cs = b_resp.get("column_semantics", {}).get(tname, {})
+                    if isinstance(b_cs, dict):
+                        llm_col_semantics.setdefault(tname, {}).update(b_cs)
+                except Exception:
+                    break
         for c in resp.get("concepts", []):
             if isinstance(c, dict) and c.get("id") and c.get("label"):
                 llm_concepts.append({
@@ -2039,14 +2100,21 @@ def get_ontology_descriptions(dfs: dict, custom_ontology: list[dict] = None) -> 
     for tname, df in dfs.items():
         c_item = custom_by_id.get(tname, {})
         c_sem = c_item.get("column_semantics", {})
+        det_prof = _compute_column_profile(df, list(df.columns))
         for col in df.columns:
             col_s = str(col)
             sem = c_sem.get(col_s, {})
-            default_conf = 100 if (is_core and tname in CORE_FLIGHT_SHEETS) else 50
-            conf = int(sem.get("confidence", default_conf))
             ff = str(sem.get("full_form") or col_s)
             meaning = str(sem.get("meaning") or f"Column {col_s} in {tname}")
             desc = str(sem.get("description") or meaning)
+            if is_core and tname in CORE_FLIGHT_SHEETS and not sem.get("user_edited"):
+                conf = 100
+            elif "confidence" in sem and sem["confidence"] is not None and (
+                sem.get("user_edited") or sem.get("confidence_source") != "fallback"
+            ):
+                conf = int(sem["confidence"])
+            else:
+                conf, _, _ = _score_column_confidence(col_s, ff, meaning, None, "", det_prof.get(col_s, {}))
             items.append({
                 "table": tname,
                 "column": col_s,
@@ -2106,8 +2174,12 @@ def apply_ontology_description_updates(
         c_sem = card.setdefault("column_semantics", {})
         entry = c_sem.setdefault(col, {})
         ff = u.get("full_form") if u.get("full_form") is not None else entry.get("full_form", col)
-        meaning = u.get("meaning") if u.get("meaning") is not None else entry.get("meaning", f"Column {col} in {tname}")
-        desc = u.get("description") if u.get("description") is not None else meaning
+        if u.get("description") is not None and u.get("meaning") is None:
+            desc = u["description"]
+            meaning = desc
+        else:
+            meaning = u.get("meaning") if u.get("meaning") is not None else entry.get("meaning", f"Column {col} in {tname}")
+            desc = u.get("description") if u.get("description") is not None else meaning
 
         entry["full_form"] = str(ff).strip() or col
         entry["meaning"] = str(meaning).strip()
@@ -3049,6 +3121,7 @@ def _run_router_step(
     vec_ontology: list[dict],
     target_model: str,
     advisor_feedback: str = None,
+    chat_context: str = "",
 ) -> tuple[list[str], list[str], str, str, dict]:
     """Step 1 Generator: Select relevant tables, rules, and mode."""
     zero_usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
@@ -3064,11 +3137,12 @@ def _run_router_step(
         "use 'unanswerable' ONLY if the requested concept truly does not exist in ANY table."
     )
     fb_block = f"\n\n--- ORCHESTRATOR ADVISOR FEEDBACK ---\n{advisor_feedback}" if advisor_feedback else ""
+    ctx_block = f"\n\n--- PRIOR CONVERSATION CONTEXT ---\n{chat_context}" if chat_context else ""
     step1_usr = (
         f"Question: {question}\n"
         f"Entities detected: {entities}\n"
         f"Tables: {json.dumps(catalog_tables)[:12000]}\n"
-        f"Rules: {json.dumps(catalog_rules)[:4000]}{fb_block}"
+        f"Rules: {json.dumps(catalog_rules)[:4000]}{ctx_block}{fb_block}"
     )
     sel_usage = dict(zero_usage)
     selected_tables = []
@@ -3151,6 +3225,7 @@ def _run_sql_kg_generator(
     db_path: str,
     target_model: str,
     advisor_feedback: str = None,
+    chat_context: str = "",
 ) -> tuple[dict, object, str, dict]:
     """Step 3 Generator: Produce SQL/KG/unanswerable plan and execute SQLite query."""
     zero_usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
@@ -3176,10 +3251,35 @@ def _run_sql_kg_generator(
         "Strictly obey ALL Ontology & KPI Rules (especially cancelled = 0, FAA > 15 / <= 15, and 100.0 * ... for percentages)."
     )
     fb_block = f"\n\n--- ORCHESTRATOR ADVISOR FEEDBACK ---\n{advisor_feedback}" if advisor_feedback else ""
-    user_prompt = f"""Question: {question}
+    compact_chat = chat_context[-2000:] if chat_context and len(chat_context) > 2000 else chat_context
+    ctx_block = f"\n\n--- PRIOR CONVERSATION CONTEXT ---\n{compact_chat}\n" if compact_chat else ""
+    sample_json = json.dumps(sample_context, default=str)
+    if len(sample_json) > 20000 and isinstance(sample_context, dict):
+        trimmed_ctx = {}
+        for t_k, t_v in sample_context.items():
+            if not isinstance(t_v, dict):
+                trimmed_ctx[t_k] = t_v
+                continue
+            t_copy = dict(t_v)
+            if isinstance(t_copy.get("sample_rows"), list):
+                t_copy["sample_rows"] = t_copy["sample_rows"][:1]
+            if isinstance(t_copy.get("_column_profile"), dict) and len(t_copy["_column_profile"]) > 30:
+                prof_items = list(t_copy["_column_profile"].items())[:30]
+                t_copy["_column_profile"] = {
+                    ck: {k2: (v2[:2] if k2 == "top_values" and isinstance(v2, list) else v2) for k2, v2 in cv.items()}
+                    for ck, cv in prof_items
+                }
+                if isinstance(t_copy.get("columns"), list):
+                    t_copy["columns"] = t_copy["columns"][:30]
+            trimmed_ctx[t_k] = t_copy
+        sample_json = json.dumps(trimmed_ctx, default=str)
+        if len(sample_json) > 24000:
+            sample_json = sample_json[:24000] + "...(truncated)"
+    kg_slice = kg_facts[:15] if kg_facts and len(kg_facts) > 15 else kg_facts
+    user_prompt = f"""Question: {question}{ctx_block}
 
 --- SELECTED TABLES & SMART SAMPLE ROWS (PRUNED COLUMNS) ---
-{json.dumps(sample_context, default=str)}
+{sample_json}
 
 --- SELECTED RULES ---
 {selected_rules_text}
@@ -3188,7 +3288,7 @@ def _run_sql_kg_generator(
 {notes_text if (prelim_mode == "kg" or "ops_notes" in selected_tables) else "None"}
 
 --- RELEVANT KG SUBGRAPH ---
-{chr(10).join(kg_facts) if kg_facts else "None"}{fb_block}
+{chr(10).join(kg_slice) if kg_slice else "None"}{fb_block}
 """
     if prelim_mode == "unanswerable" and not advisor_feedback:
         return (
@@ -3363,6 +3463,45 @@ def _orchestrator_diagnose(
         return {"action": "accept", "target_agent": None, "diagnosis": "Advisor fallback.", "feedback": ""}, zero_usage
 
 
+def _deterministic_followup_questions(
+    question: str,
+    table_cols_map: dict,
+    col_sem_by_table: dict,
+) -> list[dict]:
+    """Deterministic 5-question fallback grounded in active tables and column semantics."""
+    q_low = question.lower()
+    items = []
+    for tname, cols in list(table_cols_map.items()):
+        t_sem = (col_sem_by_table or {}).get(tname, {})
+        usable = [
+            (c, t_sem.get(c, {}).get("full_form", c))
+            for c in cols
+            if not t_sem.get(c, {}).get("is_dead_column", False)
+        ]
+        if not usable:
+            continue
+        c0, ff0 = usable[0]
+        cands = [
+            f"What is the total row count and distinct {ff0} ({c0}) count in {tname}?",
+            f"Which top 5 values of {ff0} ({c0}) appear most frequently in {tname}?",
+        ]
+        if len(usable) >= 2:
+            c1, ff1 = usable[1]
+            cands.append(f"How are records in {tname} distributed across {ff1} ({c1})?")
+        if len(usable) >= 3:
+            c2, ff2 = usable[2]
+            cands.append(f"Are there any missing or sentinel values in {ff2} ({c2}) within {tname}?")
+        if len(usable) >= 4:
+            c3, ff3 = usable[3]
+            cands.append(f"What is the breakdown of {ff0} ({c0}) by {ff3} ({c3}) in {tname}?")
+        for cand in cands:
+            if cand.lower() != q_low and len(items) < 5:
+                items.append({"q_id": f"F{len(items) + 1}", "question": cand, "trap": "Schema Follow-up"})
+        if len(items) >= 5:
+            break
+    return items[:5]
+
+
 def _generate_followup_questions(
     question: str,
     final_answer: str,
@@ -3399,19 +3538,416 @@ def _generate_followup_questions(
         f"Result Preview:\n{res_preview}\n\n"
         f"Schema:\n{json.dumps(schema_summary)[:3000]}"
     )
+    items = []
+    usage = dict(zero_usage)
     try:
-        out, usage = _call_llm_with_usage(sys_p, usr_p, model=resolved_model, num_predict=350)
-        items = []
-        for idx, fq in enumerate(out.get("followup_questions", [])[:5], start=1):
-            if isinstance(fq, dict) and fq.get("question"):
+        out, usage = _call_llm_with_usage(sys_p, usr_p, model=resolved_model, num_predict=700)
+        raw_list = out if isinstance(out, list) else (out.get("followup_questions") or out.get("questions") or [])
+        for fq in raw_list:
+            if len(items) >= 5:
+                break
+            q_str = fq.get("question") if isinstance(fq, dict) else (fq if isinstance(fq, str) else None)
+            if q_str and str(q_str).strip().lower() != question.strip().lower():
                 items.append({
-                    "q_id": f"F{idx}",
-                    "question": str(fq["question"]).strip(),
-                    "trap": str(fq.get("trap") or "Follow-up").strip(),
+                    "q_id": f"F{len(items) + 1}",
+                    "question": str(q_str).strip(),
+                    "trap": str(fq.get("trap") or "Follow-up").strip() if isinstance(fq, dict) else "Follow-up",
                 })
-        return items, usage
     except Exception:
-        return [], zero_usage
+        pass
+
+    if len(items) < 5:
+        fallback = _deterministic_followup_questions(question, table_cols_map, col_sem_by_table)
+        seen = {x["question"].lower() for x in items}
+        for fb in fallback:
+            if len(items) >= 5:
+                break
+            if fb["question"].lower() not in seen:
+                seen.add(fb["question"].lower())
+                fb["q_id"] = f"F{len(items) + 1}"
+                items.append(fb)
+    return items[:5], usage
+
+
+# ---------------- 5B. POSTGRESQL CHAT HISTORY + 8-TURN ROLLING SUMMARIZER (#158) ----------------
+PG_CHAT_DSN = os.getenv("PG_DSN", "postgresql://sravan@127.0.0.1:5432/postgres").strip()
+
+
+def _run_async_coro(coro):
+    """Run an async coroutine safely from sync code even if an event loop is already running."""
+    import asyncio
+    try:
+        asyncio.get_running_loop()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, coro).result()
+    except RuntimeError:
+        return asyncio.run(coro)
+
+
+def _chat_db_exec(query_fn, db_path: str = DB_PATH):
+    """Execute chat DB operation against PostgreSQL (psycopg2 -> asyncpg) or SQLite fallback."""
+    if PG_CHAT_DSN:
+        try:
+            import psycopg2  # type: ignore
+            conn = psycopg2.connect(PG_CHAT_DSN, connect_timeout=3)
+            conn.autocommit = True
+            try:
+                return query_fn("psycopg2", conn)
+            finally:
+                conn.close()
+        except ImportError:
+            pass
+        except Exception:
+            pass
+
+        try:
+            import asyncpg  # type: ignore
+
+            async def _run_pg():
+                conn = await asyncpg.connect(PG_CHAT_DSN, timeout=3.0)
+                try:
+                    return await query_fn("asyncpg", conn)
+                finally:
+                    await conn.close()
+
+            if query_fn.__name__.startswith("_async_"):
+                return _run_async_coro(_run_pg())
+        except Exception:
+            pass
+
+    conn = sqlite3.connect(db_path)
+    try:
+        return query_fn("sqlite", conn)
+    finally:
+        conn.close()
+
+
+def _ensure_chat_tables(db_path: str = DB_PATH):
+    if PG_CHAT_DSN:
+        try:
+            import asyncpg  # type: ignore
+
+            async def _ddl():
+                conn = await asyncpg.connect(PG_CHAT_DSN, timeout=3.0)
+                try:
+                    await conn.execute("""
+                        CREATE TABLE IF NOT EXISTS chat_sessions (
+                            session_id TEXT PRIMARY KEY,
+                            active_file TEXT,
+                            summary_text TEXT NOT NULL DEFAULT '',
+                            summarized_up_to_turn INTEGER NOT NULL DEFAULT 0,
+                            updated_at TEXT NOT NULL
+                        );
+                    """)
+                    await conn.execute("""
+                        CREATE TABLE IF NOT EXISTS chat_messages (
+                            id SERIAL PRIMARY KEY,
+                            session_id TEXT NOT NULL,
+                            turn_index INTEGER NOT NULL,
+                            question TEXT NOT NULL,
+                            answer TEXT NOT NULL,
+                            agentic_details_json TEXT NOT NULL DEFAULT '{}',
+                            created_at TEXT NOT NULL
+                        );
+                    """)
+                    await conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_chat_messages_sess_turn ON chat_messages (session_id, turn_index);"
+                    )
+                finally:
+                    await conn.close()
+
+            _run_async_coro(_ddl())
+            return "postgresql"
+        except Exception:
+            pass
+
+    conn = sqlite3.connect(db_path)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS chat_sessions (
+            session_id TEXT PRIMARY KEY,
+            active_file TEXT,
+            summary_text TEXT NOT NULL DEFAULT '',
+            summarized_up_to_turn INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL
+        );
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS chat_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id TEXT NOT NULL,
+            turn_index INTEGER NOT NULL,
+            question TEXT NOT NULL,
+            answer TEXT NOT NULL,
+            agentic_details_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL
+        );
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_messages_sess_turn ON chat_messages (session_id, turn_index);")
+    conn.commit()
+    conn.close()
+    return "sqlite"
+
+
+def get_compact_chat_context(session_id: str = "default", db_path: str = DB_PATH) -> tuple[str, list[dict], int]:
+    """Return (formatted_context, recent_turns, summarized_up_to_turn) with ONLY rolling summary + Q/A pairs."""
+    backend = _ensure_chat_tables(db_path)
+    sid = (session_id or "default").strip() or "default"
+
+    if backend == "postgresql":
+        import asyncpg  # type: ignore
+
+        async def _fetch():
+            conn = await asyncpg.connect(PG_CHAT_DSN, timeout=3.0)
+            try:
+                sess = await conn.fetchrow(
+                    "SELECT summary_text, summarized_up_to_turn FROM chat_sessions WHERE session_id = $1",
+                    sid,
+                )
+                summary_text = sess["summary_text"] if sess else ""
+                up_to = int(sess["summarized_up_to_turn"]) if sess else 0
+                rows = await conn.fetch(
+                    "SELECT turn_index, question, answer FROM chat_messages WHERE session_id = $1 AND turn_index > $2 ORDER BY turn_index ASC",
+                    sid, up_to,
+                )
+                turns = [{"turn_index": int(r["turn_index"]), "question": r["question"], "answer": r["answer"]} for r in rows]
+                return summary_text, turns, up_to
+            finally:
+                await conn.close()
+
+        summary_text, turns, up_to = _run_async_coro(_fetch())
+    else:
+        conn = sqlite3.connect(db_path)
+        cur = conn.cursor()
+        cur.execute("SELECT summary_text, summarized_up_to_turn FROM chat_sessions WHERE session_id = ?", (sid,))
+        sess = cur.fetchone()
+        summary_text = sess[0] if sess else ""
+        up_to = int(sess[1]) if sess else 0
+        cur.execute(
+            "SELECT turn_index, question, answer FROM chat_messages WHERE session_id = ? AND turn_index > ? ORDER BY turn_index ASC",
+            (sid, up_to),
+        )
+        turns = [{"turn_index": int(r[0]), "question": r[1], "answer": r[2]} for r in cur.fetchall()]
+        conn.close()
+
+    parts = []
+    if summary_text:
+        parts.append(f"Prior Summary (turns 1..{up_to}): {summary_text}")
+    for t in turns:
+        parts.append(f"Turn {t['turn_index']}: User: {t['question']} | Assistant: {t['answer']}")
+    return "\n".join(parts), turns, up_to
+
+
+def save_chat_turn_and_maybe_summarize(
+    session_id: str,
+    active_file: str,
+    question: str,
+    answer: str,
+    agentic_details: dict,
+    target_model: str,
+    db_path: str = DB_PATH,
+) -> dict:
+    """Persist chat turn and auto-summarize every 8th turn (turn_index % 8 == 0) using target_model."""
+    backend = _ensure_chat_tables(db_path)
+    sid = (session_id or "default").strip() or "default"
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    details_json = json.dumps(agentic_details or {}, default=str)
+
+    if backend == "postgresql":
+        import asyncpg  # type: ignore
+
+        async def _insert():
+            conn = await asyncpg.connect(PG_CHAT_DSN, timeout=3.0)
+            try:
+                max_t = await conn.fetchval(
+                    "SELECT COALESCE(MAX(turn_index), 0) FROM chat_messages WHERE session_id = $1", sid
+                )
+                turn_idx = int(max_t or 0) + 1
+                await conn.execute(
+                    """
+                    INSERT INTO chat_sessions (session_id, active_file, summary_text, summarized_up_to_turn, updated_at)
+                    VALUES ($1, $2, '', 0, $3)
+                    ON CONFLICT (session_id) DO UPDATE SET active_file = EXCLUDED.active_file, updated_at = EXCLUDED.updated_at
+                    """,
+                    sid, active_file or "", now_iso,
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO chat_messages (session_id, turn_index, question, answer, agentic_details_json, created_at)
+                    VALUES ($1, $2, $3, $4, $5, $6)
+                    """,
+                    sid, turn_idx, question, answer, details_json, now_iso,
+                )
+                return turn_idx
+            finally:
+                await conn.close()
+
+        turn_idx = _run_async_coro(_insert())
+    else:
+        conn = sqlite3.connect(db_path)
+        cur = conn.cursor()
+        cur.execute("SELECT COALESCE(MAX(turn_index), 0) FROM chat_messages WHERE session_id = ?", (sid,))
+        turn_idx = int(cur.fetchone()[0] or 0) + 1
+        cur.execute(
+            """
+            INSERT INTO chat_sessions (session_id, active_file, summary_text, summarized_up_to_turn, updated_at)
+            VALUES (?, ?, '', 0, ?)
+            ON CONFLICT(session_id) DO UPDATE SET active_file = excluded.active_file, updated_at = excluded.updated_at
+            """,
+            (sid, active_file or "", now_iso),
+        )
+        cur.execute(
+            """
+            INSERT INTO chat_messages (session_id, turn_index, question, answer, agentic_details_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (sid, turn_idx, question, answer, details_json, now_iso),
+        )
+        conn.commit()
+        conn.close()
+
+    summarized = False
+    if turn_idx % 8 == 0:
+        prev_summary, recent_turns, _ = get_compact_chat_context(sid, db_path=db_path)
+        sys_s = (
+            "You are a Conversation Summarizer. Merge the prior summary and the latest 8 Q&A turns into a concise, "
+            "factual summary (<= 150 words) preserving key entities, metrics, and user intent. "
+            'Return ONLY valid JSON: {"summary": "..."}.'
+        )
+        usr_s = f"Previous Summary & Recent Turns:\n{prev_summary}"
+        try:
+            resolved = resolve_model_choice(target_model or LLM_MODEL)
+            out, _ = _call_agent_llm_with_usage(sys_s, usr_s, model=resolved, num_predict=450)
+            new_summary = str(out.get("summary") or "").strip()
+            if new_summary:
+                if backend == "postgresql":
+                    import asyncpg  # type: ignore
+
+                    async def _upd():
+                        conn = await asyncpg.connect(PG_CHAT_DSN, timeout=3.0)
+                        try:
+                            await conn.execute(
+                                "UPDATE chat_sessions SET summary_text = $1, summarized_up_to_turn = $2, updated_at = $3 WHERE session_id = $4",
+                                new_summary, turn_idx, now_iso, sid,
+                            )
+                        finally:
+                            await conn.close()
+
+                    _run_async_coro(_upd())
+                else:
+                    conn = sqlite3.connect(db_path)
+                    conn.execute(
+                        "UPDATE chat_sessions SET summary_text = ?, summarized_up_to_turn = ?, updated_at = ? WHERE session_id = ?",
+                        (new_summary, turn_idx, now_iso, sid),
+                    )
+                    conn.commit()
+                    conn.close()
+                summarized = True
+        except Exception:
+            pass
+
+    return {"turn_index": turn_idx, "summarized": summarized, "backend": backend}
+
+
+def get_chat_history(session_id: str = "default", db_path: str = DB_PATH) -> dict:
+    backend = _ensure_chat_tables(db_path)
+    sid = (session_id or "default").strip() or "default"
+
+    if backend == "postgresql":
+        import asyncpg  # type: ignore
+
+        async def _load():
+            conn = await asyncpg.connect(PG_CHAT_DSN, timeout=3.0)
+            try:
+                sess = await conn.fetchrow(
+                    "SELECT active_file, summary_text, summarized_up_to_turn FROM chat_sessions WHERE session_id = $1",
+                    sid,
+                )
+                rows = await conn.fetch(
+                    "SELECT turn_index, question, answer, agentic_details_json, created_at FROM chat_messages WHERE session_id = $1 ORDER BY turn_index ASC",
+                    sid,
+                )
+                return sess, rows
+            finally:
+                await conn.close()
+
+        sess, rows = _run_async_coro(_load())
+        msgs = []
+        for r in rows:
+            try:
+                det = json.loads(r["agentic_details_json"] or "{}")
+            except Exception:
+                det = {}
+            msgs.append({
+                "turn_index": int(r["turn_index"]),
+                "question": r["question"],
+                "answer": r["answer"],
+                "agentic_details": det,
+                "created_at": r["created_at"],
+            })
+        return {
+            "session_id": sid,
+            "backend": "postgresql",
+            "active_file": sess["active_file"] if sess else None,
+            "summary_text": sess["summary_text"] if sess else "",
+            "summarized_up_to_turn": int(sess["summarized_up_to_turn"]) if sess else 0,
+            "messages": msgs,
+        }
+
+    conn = sqlite3.connect(db_path)
+    cur = conn.cursor()
+    cur.execute("SELECT active_file, summary_text, summarized_up_to_turn FROM chat_sessions WHERE session_id = ?", (sid,))
+    sess = cur.fetchone()
+    cur.execute(
+        "SELECT turn_index, question, answer, agentic_details_json, created_at FROM chat_messages WHERE session_id = ? ORDER BY turn_index ASC",
+        (sid,),
+    )
+    rows = cur.fetchall()
+    conn.close()
+    msgs = []
+    for r in rows:
+        try:
+            det = json.loads(r[3] or "{}")
+        except Exception:
+            det = {}
+        msgs.append({
+            "turn_index": int(r[0]),
+            "question": r[1],
+            "answer": r[2],
+            "agentic_details": det,
+            "created_at": r[4],
+        })
+    return {
+        "session_id": sid,
+        "backend": "sqlite",
+        "active_file": sess[0] if sess else None,
+        "summary_text": sess[1] if sess else "",
+        "summarized_up_to_turn": int(sess[2]) if sess else 0,
+        "messages": msgs,
+    }
+
+
+def reset_chat_session(session_id: str = "default", db_path: str = DB_PATH) -> None:
+    backend = _ensure_chat_tables(db_path)
+    sid = (session_id or "default").strip() or "default"
+    if backend == "postgresql":
+        import asyncpg  # type: ignore
+
+        async def _del():
+            conn = await asyncpg.connect(PG_CHAT_DSN, timeout=3.0)
+            try:
+                await conn.execute("DELETE FROM chat_messages WHERE session_id = $1", sid)
+                await conn.execute("DELETE FROM chat_sessions WHERE session_id = $1", sid)
+            finally:
+                await conn.close()
+
+        _run_async_coro(_del())
+        return
+
+    conn = sqlite3.connect(db_path)
+    conn.execute("DELETE FROM chat_messages WHERE session_id = ?", (sid,))
+    conn.execute("DELETE FROM chat_sessions WHERE session_id = ?", (sid,))
+    conn.commit()
+    conn.close()
 
 
 def ask(
@@ -3423,6 +3959,7 @@ def ask(
     verbose: bool = True,
     model: str = None,
     dfs: dict = None,
+    chat_context: str = "",
 ) -> dict:
     target_model = resolve_model_choice(model or LLM_MODEL)
     zero_usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
@@ -3458,7 +3995,7 @@ def ask(
 
     # ---- ROUND 0: Initial Generator Cascade ----
     selected_tables, selected_rules, prelim_mode, unanswerable_reason, sel_usage = _run_router_step(
-        question, entities, catalog_tables, catalog_rules, all_tables_by_id, all_rules_by_id, vec_ontology, target_model
+        question, entities, catalog_tables, catalog_rules, all_tables_by_id, all_rules_by_id, vec_ontology, target_model, chat_context=chat_context
     )
     selected_cols_map, col_usage = _run_pruner_step(
         question, selected_tables, table_cols_map, prelim_mode, target_model
@@ -3478,7 +4015,7 @@ def ask(
 
     plan, res_df, err_str, gen_usage = _run_sql_kg_generator(
         question, prelim_mode, unanswerable_reason, sample_context,
-        selected_rules_text, notes_text, selected_tables, kg_facts, db_path, target_model
+        selected_rules_text, notes_text, selected_tables, kg_facts, db_path, target_model, chat_context=chat_context
     )
 
     synth_usage = dict(zero_usage)

@@ -714,11 +714,105 @@
       border-radius: 50%;
       display: inline-block;
     }
+    /* ChatGPT-Style Continuous Chat Thread */
+    .chat-thread {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .chat-turn {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .chat-user-row {
+      display: flex;
+      justify-content: flex-end;
+    }
+    .chat-user-bubble {
+      max-width: 85%;
+      padding: 10px 14px;
+      border-radius: 12px 12px 2px 12px;
+      background: linear-gradient(135deg, #1e3a8a, #2563eb);
+      color: #ffffff;
+      font-size: 13.5px;
+      font-weight: 500;
+      line-height: 1.5;
+      box-shadow: var(--shadow-sm);
+      white-space: pre-wrap;
+    }
+    .chat-assistant-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      box-shadow: var(--shadow-sm);
+    }
+    .desc-textarea {
+      width: 100%;
+      min-width: 340px;
+      padding: 6px 8px;
+      font-size: 12px;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      resize: vertical;
+      font-family: inherit;
+    }
     .search-group {
       margin-left: auto;
       display: flex;
       align-items: center;
       gap: 6px;
+      position: relative;
+    }
+    .node-search-dropdown {
+      position: absolute;
+      top: calc(100% + 4px);
+      right: 0;
+      width: min(360px, 82vw);
+      max-height: 290px;
+      overflow-y: auto;
+      background: var(--panel);
+      border: 1px solid var(--border-hi);
+      border-radius: 10px;
+      box-shadow: var(--shadow-md);
+      z-index: 35;
+      padding: 4px;
+      display: none;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .node-search-item {
+      width: 100%;
+      text-align: left;
+      padding: 7px 9px;
+      border: none;
+      border-radius: 7px;
+      background: transparent;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      color: var(--text);
+    }
+    .node-search-item:hover,
+    .node-search-item.active {
+      background: var(--accent-soft);
+    }
+    .node-search-item-top {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .node-search-item-sub {
+      font-size: 11px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
     .search-node {
       padding: 4px 10px;
@@ -1059,7 +1153,10 @@
         <section class="card">
           <div class="card-title">
             <span>Ask Agentic Ops AI</span>
-            <span id="askStatus" style="font-size:11px; color:var(--accent); text-transform:none;"></span>
+            <div style="display:flex; align-items:center; gap:8px;">
+              <span id="askStatus" style="font-size:11px; color:var(--accent); text-transform:none;"></span>
+              <button id="newChatBtn" class="btn btn-xs" type="button">New Chat</button>
+            </div>
           </div>
           <form id="askForm" class="ask-row">
             <input
@@ -1074,6 +1171,8 @@
           </form>
           <div id="demoChips" class="chips"></div>
         </section>
+
+        <section id="chatThread" class="chat-thread" aria-live="polite" aria-label="Conversation History"></section>
 
         <!-- LIVE PROCESSING ANIMATION CARD -->
         <section id="processingCard" class="processing-card" aria-live="polite" aria-label="Processing Question">
@@ -1099,19 +1198,6 @@
             <div id="processingModelSub" class="proc-sub">Reasoning with Ontology, SQL &amp; Knowledge Graph</div>
           </div>
         </section>
-
-        <section id="answerCard" class="card" style="display:none;">
-          <div class="card-title">
-            <span>Executive Response</span>
-            <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-              <span id="tokenBadge" class="pill" style="display:none; padding:2px 8px; font-size:11px; text-transform:none;"></span>
-              <span id="verifyBadge" class="badge" style="display:none;"></span>
-              <span id="modeBadge" class="badge"></span>
-            </div>
-          </div>
-          <div id="answerBody"></div>
-          <div id="traceArea"></div>
-        </section>
       </main>
 
       <!-- RIGHT SIDE DECK: 3D ONTOLOGY & KG VISUALIZER -->
@@ -1132,8 +1218,9 @@
         <div id="deckToolbar" class="deck-toolbar">
           <div id="filterBar" style="display:flex; gap:6px; flex-wrap:wrap;"></div>
           <div class="search-group">
-            <input id="nodeSearch" class="search-node" type="text" placeholder="Find node (e.g. FL004)..." aria-label="Find node in graph" />
+            <input id="nodeSearch" class="search-node" type="text" placeholder="Find node (e.g. FL004)..." aria-label="Find node in graph" autocomplete="off" />
             <button id="findNodeBtn" class="btn btn-xs btn-deck" type="button">Find</button>
+            <div id="nodeSearchDropdown" class="node-search-dropdown" role="listbox" style="display:none;"></div>
           </div>
           <div id="searchFeedback" class="search-feedback" role="status" aria-live="polite"></div>
         </div>
@@ -1227,7 +1314,7 @@
   <dialog id="descModal" class="upload-dialog" style="width:min(1040px, 95vw);" aria-labelledby="descModalTitle">
     <div class="modal-header">
       <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
-        <h2 id="descModalTitle">Ontology Column Meanings &amp; Descriptions</h2>
+        <h2 id="descModalTitle">Ontology Column Descriptions</h2>
         <span id="descModalSummary" class="pill">Loading...</span>
       </div>
       <div style="display:flex; gap:8px; align-items:center;">
@@ -1236,8 +1323,9 @@
       </div>
     </div>
     <div class="modal-body">
+      <input id="descSearchInput" class="ask-input" type="search" placeholder="Search column, table, full form, description, synonyms, or &lt;80..." aria-label="Search ontology descriptions" />
       <div id="descModalStatus" class="upload-status"></div>
-      <div id="descTableWrap" class="table-wrap" style="margin-top:0;"></div>
+      <div id="descTableWrap" class="table-wrap" style="margin-top:0; overflow-x:hidden;"></div>
     </div>
   </dialog>
 
@@ -1407,7 +1495,7 @@
       if (typeof THREE === "undefined") return null;
 
       const group = new THREE.Group();
-      const geometry = new THREE.SphereGeometry(radius, 16, 16);
+      const geometry = getCachedSphereGeometry(radius);
       const linearColor = new THREE.Color(sphereColor).convertSRGBToLinear();
       const material = new THREE.MeshLambertMaterial({
         color: linearColor,
@@ -1483,12 +1571,129 @@
       return tip;
     }
 
+    const sphereGeomCache = new Map();
+    function getCachedSphereGeometry(radius) {
+      const key = radius.toFixed(1);
+      if (!sphereGeomCache.has(key)) {
+        sphereGeomCache.set(key, new THREE.SphereGeometry(radius, 16, 16));
+      }
+      return sphereGeomCache.get(key);
+    }
+
+    function hasWebGLSupport() {
+      try {
+        const testCanvas = document.createElement("canvas");
+        const gl = testCanvas.getContext("webgl2") || testCanvas.getContext("webgl") || testCanvas.getContext("experimental-webgl");
+        return Boolean(gl && !gl.isContextLost());
+      } catch (_) {
+        return false;
+      }
+    }
+
+    function init2DFallback(container, stage, fallbackErr) {
+      is2DFallback = true;
+      container.replaceChildren();
+      if (typeof ForceGraph !== "undefined") {
+        graphInstance = ForceGraph()(container)
+          .backgroundColor("#f8fafc")
+          .nodeLabel((n) => formatNodeTooltip(n))
+          .nodeCanvasObject((node, ctx, globalScale) => {
+            const hasHighlight = highlightedSet.size > 0;
+            const isFocus = focusNodeIds.has(node.id);
+            const isHighlighted = highlightedSet.has(node.id);
+            const isDimmed = hasHighlight && !isHighlighted;
+            const baseColor = getNodeColor(node.type);
+            const color = isDimmed ? "#e2e8f0" : (isFocus ? "#1e3a8a" : baseColor);
+            const r = isDimmed ? 3.5 : (isFocus ? 7.5 : (isHighlighted ? 6.5 : 5.5));
+
+            ctx.save();
+            ctx.globalAlpha = isDimmed ? 0.14 : 0.96;
+            ctx.beginPath();
+            ctx.arc(node.x, node.y, r, 0, 2 * Math.PI, false);
+            ctx.fillStyle = color;
+            ctx.fill();
+
+            const showLbl = !isDimmed && (activeView === "ontology" || isFocus || isHighlighted || currentRenderedNodeCount <= 160 || !String(node.id || "").includes("#"));
+            if (showLbl) {
+              const label = String(node.label || node.id);
+              const fontSize = 11 / Math.max(0.8, globalScale);
+              ctx.font = `${(isFocus || isHighlighted) ? "700" : "500"} ${fontSize}px -apple-system, sans-serif`;
+              const tw = ctx.measureText(label).width;
+              const pad = 3 / Math.max(0.8, globalScale);
+              ctx.fillStyle = isFocus ? "rgba(219, 234, 254, 0.95)" : "rgba(255, 255, 255, 0.92)";
+              ctx.strokeStyle = isFocus ? "#2563eb" : "#cbd5e1";
+              ctx.lineWidth = 0.8 / Math.max(0.8, globalScale);
+              ctx.beginPath();
+              ctx.rect(node.x - tw / 2 - pad, node.y + r + 1.5, tw + pad * 2, fontSize + pad * 1.4);
+              ctx.fill();
+              ctx.stroke();
+              ctx.textAlign = "center";
+              ctx.textBaseline = "top";
+              ctx.fillStyle = "#0f172a";
+              ctx.fillText(label, node.x, node.y + r + 1.5 + pad * 0.7);
+            }
+            ctx.restore();
+          })
+          .linkColor((l) => {
+            const [s, t] = getLinkEndpoints(l);
+            if (highlightedSet.size > 0) {
+              if (highlightedSet.has(s) && highlightedSet.has(t)) {
+                if (l.rel === "PREV_FLIGHT") return "#9f1239";
+                if (l.rel === "GOVERNS") return "#b45309";
+                return "#1e293b";
+              }
+              return "rgba(100, 116, 139, 0.08)";
+            }
+            if (l.rel === "PREV_FLIGHT") return "rgba(159, 18, 57, 0.6)";
+            if (l.rel === "GOVERNS") return "rgba(180, 83, 9, 0.6)";
+            return "rgba(71, 85, 105, 0.5)";
+          })
+          .linkWidth((l) => {
+            const [s, t] = getLinkEndpoints(l);
+            return (highlightedSet.size > 0 && highlightedSet.has(s) && highlightedSet.has(t)) ? 2.4 : 1.1;
+          })
+          .linkDirectionalArrowLength(4)
+          .linkDirectionalArrowRelPos(1)
+          .onEngineStop(() => {
+            if (shouldAutoFit && graphInstance) {
+              shouldAutoFit = false;
+              graphInstance.zoomToFit(400, 95);
+            }
+          })
+          .onNodeClick((node) => {
+            shouldAutoFit = false;
+            showInspector(node);
+          });
+
+        if (typeof ResizeObserver !== "undefined") {
+          const ro = new ResizeObserver((entries) => {
+            for (const entry of entries) {
+              const { width, height } = entry.contentRect;
+              if (width > 0 && height > 0 && graphInstance) {
+                graphInstance.width(width).height(height);
+              }
+            }
+          });
+          ro.observe(stage);
+        }
+        resizeGraph();
+        window.addEventListener("resize", resizeGraph);
+      } else {
+        graphInstance = null;
+        const msgBox = document.createElement("div");
+        msgBox.className = "error-box";
+        msgBox.style.margin = "24px";
+        msgBox.textContent = `3D Renderer Error: ${fallbackErr && fallbackErr.message ? fallbackErr.message : "WebGL unavailable"}`;
+        container.replaceChildren(msgBox);
+      }
+    }
+
     function init3DGraph() {
       const container = el("graph3d");
       const stage = container.parentElement;
       try {
-        if (typeof ForceGraph3D === "undefined") {
-          throw new Error("3d-force-graph library failed to load from CDN.");
+        if (!hasWebGLSupport() || typeof ForceGraph3D === "undefined") {
+          throw new Error("WebGL or 3d-force-graph unavailable.");
         }
         try {
           graphInstance = ForceGraph3D()(container);
@@ -1498,6 +1703,19 @@
             rendererConfig: { antialias: false, failIfMajorPerformanceCaveat: false, powerPreference: "default" }
           })(container);
         }
+        const canvas = container.querySelector("canvas");
+        const gl = canvas && (canvas.getContext("webgl2") || canvas.getContext("webgl"));
+        if (gl && gl.isContextLost()) {
+          throw new Error("WebGL context lost during initialization.");
+        }
+        if (canvas) {
+          canvas.addEventListener("webglcontextlost", (e) => {
+            e.preventDefault();
+            init2DFallback(container, stage, new Error("WebGL context lost"));
+            renderActiveGraph();
+          });
+        }
+        is2DFallback = false;
         graphInstance
           .backgroundColor("#f8fafc")
           .nodeLabel((n) => formatNodeTooltip(n))
@@ -1562,101 +1780,7 @@
         window.addEventListener("resize", resizeGraph);
       } catch (err) {
         console.warn("WebGL 3D unavailable, falling back to interactive 2D Canvas:", err);
-        container.replaceChildren();
-        if (typeof ForceGraph !== "undefined") {
-          is2DFallback = true;
-          graphInstance = ForceGraph()(container)
-            .backgroundColor("#f8fafc")
-            .nodeLabel((n) => `${n.label || n.id} [${n.type}]`)
-            .nodeCanvasObject((node, ctx, globalScale) => {
-              const hasHighlight = highlightedSet.size > 0;
-              const isFocus = focusNodeIds.has(node.id);
-              const isHighlighted = highlightedSet.has(node.id);
-              const isDimmed = hasHighlight && !isHighlighted;
-              const baseColor = getNodeColor(node.type);
-              const color = isDimmed ? "#e2e8f0" : (isFocus ? "#1e3a8a" : baseColor);
-              const r = isDimmed ? 3.5 : (isFocus ? 7.5 : (isHighlighted ? 6.5 : 5.5));
-
-              ctx.save();
-              ctx.globalAlpha = isDimmed ? 0.14 : 0.96;
-              ctx.beginPath();
-              ctx.arc(node.x, node.y, r, 0, 2 * Math.PI, false);
-              ctx.fillStyle = color;
-              ctx.fill();
-
-              const showLbl = !isDimmed && (activeView === "ontology" || isFocus || isHighlighted || currentRenderedNodeCount <= 160 || !String(node.id || "").includes("#"));
-              if (showLbl) {
-                const label = String(node.label || node.id);
-                const fontSize = 11 / Math.max(0.8, globalScale);
-                ctx.font = `${(isFocus || isHighlighted) ? "700" : "500"} ${fontSize}px -apple-system, sans-serif`;
-                const tw = ctx.measureText(label).width;
-                const pad = 3 / Math.max(0.8, globalScale);
-                ctx.fillStyle = isFocus ? "rgba(219, 234, 254, 0.95)" : "rgba(255, 255, 255, 0.92)";
-                ctx.strokeStyle = isFocus ? "#2563eb" : "#cbd5e1";
-                ctx.lineWidth = 0.8 / Math.max(0.8, globalScale);
-                ctx.beginPath();
-                ctx.rect(node.x - tw / 2 - pad, node.y + r + 1.5, tw + pad * 2, fontSize + pad * 1.4);
-                ctx.fill();
-                ctx.stroke();
-                ctx.textAlign = "center";
-                ctx.textBaseline = "top";
-                ctx.fillStyle = "#0f172a";
-                ctx.fillText(label, node.x, node.y + r + 1.5 + pad * 0.7);
-              }
-              ctx.restore();
-            })
-            .linkColor((l) => {
-              const [s, t] = getLinkEndpoints(l);
-              if (highlightedSet.size > 0) {
-                if (highlightedSet.has(s) && highlightedSet.has(t)) {
-                  if (l.rel === "PREV_FLIGHT") return "#9f1239";
-                  if (l.rel === "GOVERNS") return "#b45309";
-                  return "#1e293b";
-                }
-                return "rgba(100, 116, 139, 0.08)";
-              }
-              if (l.rel === "PREV_FLIGHT") return "rgba(159, 18, 57, 0.6)";
-              if (l.rel === "GOVERNS") return "rgba(180, 83, 9, 0.6)";
-              return "rgba(71, 85, 105, 0.5)";
-            })
-            .linkWidth((l) => {
-              const [s, t] = getLinkEndpoints(l);
-              return (highlightedSet.size > 0 && highlightedSet.has(s) && highlightedSet.has(t)) ? 2.4 : 1.1;
-            })
-            .linkDirectionalArrowLength(4)
-            .linkDirectionalArrowRelPos(1)
-            .onEngineStop(() => {
-              if (shouldAutoFit && graphInstance) {
-                shouldAutoFit = false;
-                graphInstance.zoomToFit(400, 95);
-              }
-            })
-            .onNodeClick((node) => {
-              shouldAutoFit = false;
-              showInspector(node);
-            });
-
-          if (typeof ResizeObserver !== "undefined") {
-            const ro = new ResizeObserver((entries) => {
-              for (const entry of entries) {
-                const { width, height } = entry.contentRect;
-                if (width > 0 && height > 0 && graphInstance) {
-                  graphInstance.width(width).height(height);
-                }
-              }
-            });
-            ro.observe(stage);
-          }
-          resizeGraph();
-          window.addEventListener("resize", resizeGraph);
-        } else {
-          graphInstance = null;
-          const msgBox = document.createElement("div");
-          msgBox.className = "error-box";
-          msgBox.style.margin = "24px";
-          msgBox.textContent = `3D Renderer Error: ${err && err.message ? err.message : String(err)}`;
-          container.replaceChildren(msgBox);
-        }
+        init2DFallback(container, stage, err);
       }
     }
 
@@ -1867,6 +1991,9 @@
     }
 
     function switchTab(view) {
+      if (el("uploadModal") && el("uploadModal").open) {
+        el("uploadModal").close();
+      }
       activeView = view;
       hiddenTypes.clear();
       focusNodeIds.clear();
@@ -1874,6 +2001,7 @@
       el("resetHighlightBtn").style.display = "none";
       el("searchFeedback").className = "search-feedback";
       el("searchFeedback").textContent = "";
+      if (el("nodeSearchDropdown")) el("nodeSearchDropdown").style.display = "none";
       el("tabOntology").setAttribute("aria-selected", String(view === "ontology"));
       el("tabKG").setAttribute("aria-selected", String(view === "kg"));
       el("tabData").setAttribute("aria-selected", String(view === "data"));
@@ -1886,6 +2014,9 @@
       el("resetCamBtn").style.display = isData ? "none" : "inline-flex";
 
       if (isData) {
+        if (graphInstance && typeof graphInstance.pauseAnimation === "function") {
+          graphInstance.pauseAnimation();
+        }
         const tableNames = Object.keys(currentTablesMap || {});
         if (tableNames.length > 0) {
           const target = (activeTableName && currentTablesMap[activeTableName] !== undefined)
@@ -1894,9 +2025,14 @@
           loadDataSheet(target);
         }
       } else {
-        resizeGraph();
-        shouldAutoFit = true;
-        renderActiveGraph();
+        if (graphInstance && typeof graphInstance.resumeAnimation === "function") {
+          graphInstance.resumeAnimation();
+        }
+        requestAnimationFrame(() => {
+          resizeGraph();
+          shouldAutoFit = true;
+          renderActiveGraph();
+        });
       }
     }
 
@@ -2032,7 +2168,11 @@
     }
 
     function applyState(state) {
+      const prevFileName = activeFileName;
       activeFileName = state.file_name || "";
+      if (prevFileName && prevFileName !== activeFileName) {
+        activeTableName = null;
+      }
       el("statFile").textContent = state.file_name;
       el("nodeInspector").style.display = "none";
 
@@ -2204,37 +2344,83 @@
       return box;
     }
 
-    function renderAnswer(data) {
-      lastAskData = data;
-      el("answerCard").style.display = "block";
-      const badge = el("modeBadge");
-      badge.textContent = data.mode === "sql" ? "SQL + ONTOLOGY" : "KNOWLEDGE GRAPH";
-      badge.className = "badge " + (data.mode === "sql" ? "badge-sql" : "badge-kg");
+    const CHAT_SESSION_KEY = "agentic_ops_chat_session_id";
+    let chatSessionId = (() => {
+      try {
+        let id = localStorage.getItem(CHAT_SESSION_KEY);
+        if (!id) {
+          id = "sess_" + Date.now();
+          localStorage.setItem(CHAT_SESSION_KEY, id);
+        }
+        return id;
+      } catch (_) {
+        return "default";
+      }
+    })();
 
-      const vBadge = el("verifyBadge");
-      if (data.verification && data.verification.overall_status) {
-        const isVerified = data.verification.overall_status === "VERIFIED";
-        vBadge.textContent = `${data.verification.overall_status} · ${data.verification.accuracy_score ?? 100}%`;
-        vBadge.className = "badge " + (isVerified ? "badge-verified" : "badge-review");
-        vBadge.style.display = "inline-block";
-      } else {
-        vBadge.style.display = "none";
+    function appendChatTurn(questionText, data, options = {}) {
+      lastAskData = data;
+      const thread = el("chatThread");
+      if (!thread) return;
+
+      const turn = document.createElement("div");
+      turn.className = "chat-turn";
+
+      if (questionText) {
+        const uRow = document.createElement("div");
+        uRow.className = "chat-user-row";
+        const uBubble = document.createElement("div");
+        uBubble.className = "chat-user-bubble";
+        uBubble.textContent = questionText;
+        uRow.appendChild(uBubble);
+        turn.appendChild(uRow);
       }
 
-      const tBadge = el("tokenBadge");
+      const card = document.createElement("div");
+      card.className = "chat-assistant-card";
+
+      const titleBar = document.createElement("div");
+      titleBar.className = "card-title";
+      const titleLbl = document.createElement("span");
+      titleLbl.textContent = data.turn_index ? `Response · Turn ${data.turn_index}` : "Executive Response";
+      titleBar.appendChild(titleLbl);
+
+      const badgeGroup = document.createElement("div");
+      badgeGroup.style.display = "flex";
+      badgeGroup.style.alignItems = "center";
+      badgeGroup.style.gap = "6px";
+      badgeGroup.style.flexWrap = "wrap";
+
       if (data.token_usage && data.token_usage.total) {
         const tot = data.token_usage.total;
         const inTok = Number(tot.input_tokens || 0).toLocaleString();
         const outTok = Number(tot.output_tokens || 0).toLocaleString();
+        const tBadge = document.createElement("span");
+        tBadge.className = "pill";
+        tBadge.style.padding = "2px 8px";
+        tBadge.style.fontSize = "11px";
+        tBadge.style.textTransform = "none";
         tBadge.textContent = `Tokens: ${inTok} in / ${outTok} out`;
-        tBadge.style.display = "inline-flex";
-      } else {
-        tBadge.style.display = "none";
+        badgeGroup.appendChild(tBadge);
       }
 
-      const body = el("answerBody");
-      body.replaceChildren();
+      if (data.verification && data.verification.overall_status) {
+        const isVerified = data.verification.overall_status === "VERIFIED";
+        const vBadge = document.createElement("span");
+        vBadge.className = "badge " + (isVerified ? "badge-verified" : "badge-review");
+        vBadge.textContent = `${data.verification.overall_status} · ${data.verification.accuracy_score ?? 100}%`;
+        badgeGroup.appendChild(vBadge);
+      }
 
+      const modeBadge = document.createElement("span");
+      modeBadge.textContent = data.mode === "sql" ? "SQL + ONTOLOGY" : "KNOWLEDGE GRAPH";
+      modeBadge.className = "badge " + (data.mode === "sql" ? "badge-sql" : "badge-kg");
+      badgeGroup.appendChild(modeBadge);
+
+      titleBar.appendChild(badgeGroup);
+      card.appendChild(titleBar);
+
+      const body = document.createElement("div");
       if (data.error) {
         const err = document.createElement("div");
         err.className = "error-box";
@@ -2255,10 +2441,7 @@
           body.appendChild(buildSemanticTable(data.columns, data.rows));
         }
       }
-
-      // Collapsible Dropdown for Agentic Execution & SQL Details
-      const trace = el("traceArea");
-      trace.replaceChildren();
+      card.appendChild(body);
 
       const details = document.createElement("details");
       details.className = "agentic-details";
@@ -2269,7 +2452,6 @@
       const detailsBody = document.createElement("div");
       detailsBody.className = "details-body";
 
-      // Prominent 3D Graph Jump Buttons inside Dropdown
       const ontIds = (data.retrieved_ontology || [])
         .map((it) => (typeof it === "object" && it !== null ? it.id : null))
         .filter(Boolean);
@@ -2561,20 +2743,55 @@
       }
 
       details.appendChild(detailsBody);
-      trace.appendChild(details);
+      card.appendChild(details);
+      turn.appendChild(card);
+      thread.appendChild(turn);
 
-      focusNodeIds.clear();
-      highlightedSet.clear();
-      el("resetHighlightBtn").style.display = "none";
-      if (kgIds.length > 0 && activeView === "kg") {
-        applyHighlight(kgIds, "kg", false);
-      } else if (activeView !== "data") {
-        refreshGraphAppearance();
+      if (!options.skipScroll) {
+        turn.scrollIntoView({ behavior: "smooth", block: "end" });
+      }
+
+      if (!options.skipGraphHighlight) {
+        focusNodeIds.clear();
+        highlightedSet.clear();
+        el("resetHighlightBtn").style.display = "none";
+        if (kgIds.length > 0 && activeView === "kg") {
+          applyHighlight(kgIds, "kg", false);
+        } else if (activeView !== "data") {
+          refreshGraphAppearance();
+        }
       }
     }
 
+    function renderAnswer(data) {
+      appendChatTurn(data.question || "", data);
+    }
+
+    async function loadChatHistory() {
+      try {
+        const res = await fetch(`/api/chat/history?session_id=${encodeURIComponent(chatSessionId)}`);
+        if (!res.ok) return;
+        const data = await readJsonSafe(res);
+        const thread = el("chatThread");
+        if (!thread) return;
+        thread.replaceChildren();
+        const msgs = data.messages || [];
+        for (const msg of msgs) {
+          const det = msg.agentic_details || {};
+          appendChatTurn(msg.question || "", {
+            ...det,
+            question: msg.question || "",
+            final_answer: msg.answer || det.final_answer || "",
+            turn_index: msg.turn_index,
+          }, { skipGraphHighlight: true, skipScroll: true });
+        }
+        if (msgs.length > 0 && thread.lastElementChild) {
+          thread.lastElementChild.scrollIntoView({ block: "end" });
+        }
+      } catch (_) {}
+    }
+
     function startProcessingAnimation(selectedModel) {
-      el("answerCard").style.display = "none";
       el("processingCard").classList.add("visible");
       el("processingModelSub").textContent = `Model: ${selectedModel} · Ontology + SQL + KG`;
       let idx = 0;
@@ -2592,6 +2809,137 @@
       el("processingCard").classList.remove("visible");
     }
 
+    function scoreElasticMatch(query, fields) {
+      const qRaw = String(query || "").trim().toLowerCase();
+      if (!qRaw) return 1;
+      const tokens = qRaw.split(/\s+/).filter(Boolean);
+      let total = 0;
+      for (const tok of tokens) {
+        let bestTok = 0;
+        for (const [val, weight] of fields) {
+          const s = String(val || "").toLowerCase();
+          if (!s) continue;
+          if (s === tok) {
+            bestTok = Math.max(bestTok, 100 * weight);
+          } else if (s.startsWith(tok)) {
+            bestTok = Math.max(bestTok, 70 * weight);
+          } else if (s.includes(tok)) {
+            bestTok = Math.max(bestTok, 45 * weight);
+          } else if (tok.length >= 2) {
+            let ti = 0;
+            for (let si = 0; si < s.length && ti < tok.length; si++) {
+              if (s[si] === tok[ti]) ti++;
+            }
+            if (ti === tok.length) {
+              bestTok = Math.max(bestTok, 18 * weight);
+            }
+          }
+        }
+        if (bestTok === 0) return 0;
+        total += bestTok;
+      }
+      return total;
+    }
+
+    function focusGraphNode(match) {
+      if (!match) return;
+      const fb = el("searchFeedback");
+      fb.className = "search-feedback visible ok";
+      fb.textContent = `Focused: ${match.label || match.id}`;
+      if (el("nodeSearchDropdown")) el("nodeSearchDropdown").style.display = "none";
+      showInspector(match);
+      applyHighlight([match.id], activeView, false);
+      if (graphInstance) {
+        if (is2DFallback && typeof graphInstance.centerAt === "function" && match.x != null) {
+          graphInstance.centerAt(match.x, match.y, 600);
+          if (typeof graphInstance.zoom === "function") graphInstance.zoom(3.2, 600);
+        } else if (!is2DFallback && match.x != null) {
+          focusCameraOnNode(match);
+        }
+      }
+    }
+
+    let nodeDropdownMatches = [];
+    let nodeDropdownIdx = -1;
+
+    function updateNodeSearchDropdown() {
+      const dd = el("nodeSearchDropdown");
+      if (!dd || !graphInstance) return;
+      const term = el("nodeSearch").value.trim();
+      if (!term) {
+        dd.style.display = "none";
+        nodeDropdownMatches = [];
+        nodeDropdownIdx = -1;
+        return;
+      }
+      const nodes = (graphInstance.graphData && graphInstance.graphData().nodes) || [];
+      const scored = [];
+      for (const n of nodes) {
+        const sc = scoreElasticMatch(term, [
+          [n.id, 6],
+          [n.label, 5],
+          [n.full_form, 4],
+          [n.type, 3],
+          [n.description, 2],
+          [n.meaning, 2],
+        ]);
+        if (sc > 0) scored.push({ node: n, score: sc });
+      }
+      scored.sort((a, b) => b.score - a.score);
+      nodeDropdownMatches = scored.slice(0, 10).map((x) => x.node);
+      nodeDropdownIdx = -1;
+
+      dd.replaceChildren();
+      if (nodeDropdownMatches.length === 0) {
+        const empty = document.createElement("div");
+        empty.style.padding = "8px 10px";
+        empty.style.fontSize = "11.5px";
+        empty.style.color = "var(--muted)";
+        empty.textContent = `No matches for "${term}"`;
+        dd.appendChild(empty);
+        dd.style.display = "flex";
+        return;
+      }
+
+      nodeDropdownMatches.forEach((n, idx) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "node-search-item";
+        btn.setAttribute("role", "option");
+
+        const top = document.createElement("div");
+        top.className = "node-search-item-top";
+        const lbl = document.createElement("span");
+        lbl.textContent = String(n.label || n.id);
+        top.appendChild(lbl);
+        const tag = document.createElement("span");
+        tag.className = "item-tag";
+        tag.textContent = String(n.type || "Node");
+        top.appendChild(tag);
+        if (n.full_form && n.full_form !== (n.label || n.id)) {
+          const ff = document.createElement("span");
+          ff.style.color = "var(--accent-2)";
+          ff.style.fontWeight = "600";
+          ff.style.fontSize = "11px";
+          ff.textContent = String(n.full_form);
+          top.appendChild(ff);
+        }
+        btn.appendChild(top);
+
+        const descTxt = n.description || n.meaning || "";
+        if (descTxt) {
+          const sub = document.createElement("div");
+          sub.className = "node-search-item-sub";
+          sub.textContent = String(descTxt);
+          btn.appendChild(sub);
+        }
+
+        btn.addEventListener("click", () => focusGraphNode(n));
+        dd.appendChild(btn);
+      });
+      dd.style.display = "flex";
+    }
+
     function performNodeSearch() {
       if (!graphInstance) return;
       const term = el("nodeSearch").value.trim();
@@ -2601,9 +2949,14 @@
         fb.textContent = "";
         return;
       }
+      if (nodeDropdownMatches.length > 0) {
+        const chosen = nodeDropdownIdx >= 0 ? nodeDropdownMatches[nodeDropdownIdx] : nodeDropdownMatches[0];
+        focusGraphNode(chosen);
+        return;
+      }
       const q = term.toLowerCase();
       const nodes = graphInstance.graphData().nodes;
-      const searchFields = ["id", "label", "full_form", "meaning", "flight_no", "name", "city", "model", "text"];
+      const searchFields = ["id", "label", "full_form", "meaning", "description", "flight_no", "name", "city", "model", "text"];
 
       const match = nodes.find((n) => {
         if (n.id && n.id.toLowerCase() === q) return true;
@@ -2619,10 +2972,7 @@
         return;
       }
 
-      fb.className = "search-feedback visible ok";
-      fb.textContent = `Focused: ${match.label || match.id}`;
-      showInspector(match);
-      applyHighlight([match.id], activeView, false);
+      focusGraphNode(match);
     }
 
     function renderIngestionReport(report) {
@@ -2791,10 +3141,24 @@
       }
     });
 
+    el("newChatBtn").addEventListener("click", async () => {
+      try {
+        await fetch("/api/chat/reset", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ session_id: chatSessionId }),
+        });
+      } catch (_) {}
+      el("chatThread").replaceChildren();
+      el("askStatus").textContent = "New chat started.";
+      setTimeout(() => { el("askStatus").textContent = ""; }, 1800);
+    });
+
     el("askForm").addEventListener("submit", async (e) => {
       e.preventDefault();
       const q = el("questionInput").value.trim();
       if (!q) return;
+      el("questionInput").value = "";
       el("askBtn").disabled = true;
       const selectedModel = el("modelSelect").value;
       el("askStatus").textContent = `Running (${selectedModel})...`;
@@ -2803,12 +3167,12 @@
         const res = await fetch("/api/ask", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ question: q, model: selectedModel }),
+          body: JSON.stringify({ question: q, model: selectedModel, session_id: chatSessionId }),
         });
         const data = await readJsonSafe(res);
         if (!res.ok) throw new Error(data.detail || "Request failed");
         stopProcessingAnimation();
-        renderAnswer(data);
+        appendChatTurn(q, data);
         if (Array.isArray(data.followup_questions) && data.followup_questions.length > 0) {
           renderDemoChips(data.followup_questions);
           updateQuestionPlaceholder(data.followup_questions, activeFileName);
@@ -2837,6 +3201,13 @@
     // Description Editor Modal
     const descModal = el("descModal");
     let descRowInputs = [];
+    let allDescItems = [];
+
+    function autoSizeTextarea(ta) {
+      if (!ta) return;
+      ta.style.height = "auto";
+      ta.style.height = Math.max(48, ta.scrollHeight) + "px";
+    }
 
     async function saveDescriptionRows(updates) {
       if (!updates || updates.length === 0) return;
@@ -2851,9 +3222,10 @@
         });
         const data = await readJsonSafe(res);
         if (!res.ok) throw new Error(data.detail || "Save failed");
+        allDescItems = data.items || [];
         updateDescBadge(data.low_confidence_count || 0);
-        renderDescTable(data.items || []);
-        el("descModalSummary").textContent = `${data.low_confidence_count || 0} low-confidence (<80%) · ${(data.items || []).length} total`;
+        filterAndRenderDescTable();
+        el("descModalSummary").textContent = `${data.low_confidence_count || 0} low-confidence (<80%) · ${allDescItems.length} total`;
         el("descModalStatus").textContent = `Saved ${data.updated_count} column(s) and updated Ontology/KG.`;
         await loadAllData();
       } catch (err) {
@@ -2864,17 +3236,53 @@
       }
     }
 
-    function renderDescTable(items) {
+    function filterAndRenderDescTable() {
+      const q = el("descSearchInput") ? el("descSearchInput").value.trim() : "";
+      if (!q) {
+        const sorted = [...allDescItems].sort((a, b) => {
+          const alow = Number(a.confidence ?? 100) >= 80 ? 1 : 0;
+          const blow = Number(b.confidence ?? 100) >= 80 ? 1 : 0;
+          if (alow !== blow) return alow - blow;
+          return (a.confidence ?? 100) - (b.confidence ?? 100);
+        });
+        renderDescTable(sorted, false);
+        return;
+      }
+      const isLowFilter = q === "<80" || q.toLowerCase() === "low";
+      const scored = [];
+      for (const item of allDescItems) {
+        if (isLowFilter) {
+          if (Number(item.confidence ?? 100) < 80) scored.push({ item, score: 100 });
+          continue;
+        }
+        const synStr = Array.isArray(item.synonyms) ? item.synonyms.join(" ") : (item.synonyms || "");
+        const sc = scoreElasticMatch(q, [
+          [item.column, 5],
+          [item.full_form, 4],
+          [item.table, 3],
+          [synStr, 3],
+          [item.description, 2],
+          [`${item.confidence ?? 100}%`, 1],
+        ]);
+        if (sc > 0) scored.push({ item, score: sc });
+      }
+      scored.sort((a, b) => b.score - a.score || (a.item.confidence ?? 100) - (b.item.confidence ?? 100));
+      renderDescTable(scored.map((x) => x.item), true);
+    }
+
+    function renderDescTable(items, preserveOrder = false) {
       const wrap = el("descTableWrap");
       wrap.replaceChildren();
       descRowInputs = [];
 
-      const sorted = [...(items || [])].sort((a, b) => (a.confidence ?? 100) - (b.confidence ?? 100));
-      if (sorted.length === 0) {
+      const rowsToRender = preserveOrder
+        ? [...(items || [])]
+        : [...(items || [])].sort((a, b) => (a.confidence ?? 100) - (b.confidence ?? 100));
+      if (rowsToRender.length === 0) {
         const empty = document.createElement("div");
         empty.style.padding = "16px";
         empty.style.color = "var(--muted)";
-        empty.textContent = "No ontology column descriptions available.";
+        empty.textContent = "No matching ontology column descriptions.";
         wrap.appendChild(empty);
         return;
       }
@@ -2883,7 +3291,7 @@
       table.className = "excel-table";
       const thead = document.createElement("thead");
       const headRow = document.createElement("tr");
-      for (const colLabel of ["Table / Column", "Confidence", "Full Form", "Meaning", "Description", "Action"]) {
+      for (const colLabel of ["Table / Column", "Confidence", "Full Form", "Description", "Action"]) {
         const th = document.createElement("th");
         th.scope = "col";
         th.textContent = colLabel;
@@ -2893,7 +3301,8 @@
       table.appendChild(thead);
 
       const tbody = document.createElement("tbody");
-      for (const item of sorted) {
+      const textareas = [];
+      for (const item of rowsToRender) {
         const conf = Number(item.confidence ?? 100);
         const isLow = conf < 80;
         const tr = document.createElement("tr");
@@ -2913,49 +3322,51 @@
         tdConf.appendChild(confBadge);
         tr.appendChild(tdConf);
 
-        const makeInput = (val, placeholder) => {
-          const inp = document.createElement("input");
-          inp.type = "text";
-          inp.className = "ask-input";
-          inp.style.padding = "5px 8px";
-          inp.style.fontSize = "12px";
-          inp.style.minWidth = "150px";
-          inp.value = val || "";
-          inp.placeholder = placeholder || "";
-          return inp;
-        };
+        const inpFullForm = document.createElement("input");
+        inpFullForm.type = "text";
+        inpFullForm.className = "ask-input";
+        inpFullForm.style.padding = "6px 8px";
+        inpFullForm.style.fontSize = "12px";
+        inpFullForm.style.minWidth = "160px";
+        inpFullForm.value = item.full_form || "";
+        inpFullForm.placeholder = "Full form...";
 
-        const inpFullForm = makeInput(item.full_form, "Full form...");
-        const inpMeaning = makeInput(item.meaning, "Meaning...");
-        const inpDesc = makeInput(item.description, "Description...");
+        const taDesc = document.createElement("textarea");
+        taDesc.className = "ask-input desc-textarea";
+        taDesc.rows = 2;
+        taDesc.value = item.description || item.meaning || "";
+        taDesc.placeholder = "Description...";
+        textareas.push(taDesc);
 
         const getRowPayload = () => ({
           table: item.table,
           column: item.column,
           full_form: inpFullForm.value.trim(),
-          meaning: inpMeaning.value.trim(),
-          description: inpDesc.value.trim(),
+          description: taDesc.value.trim(),
         });
 
-        for (const inp of [inpFullForm, inpMeaning, inpDesc]) {
-          inp.addEventListener("keydown", (e) => {
-            if (e.key === "Enter" && !e.shiftKey) {
-              e.preventDefault();
-              saveDescriptionRows([getRowPayload()]);
-            }
-          });
-        }
+        inpFullForm.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" && !e.shiftKey) {
+            e.preventDefault();
+            saveDescriptionRows([getRowPayload()]);
+          }
+        });
+        taDesc.addEventListener("input", () => autoSizeTextarea(taDesc));
+        taDesc.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" && !e.shiftKey) {
+            e.preventDefault();
+            saveDescriptionRows([getRowPayload()]);
+          }
+        });
 
         const tdFF = document.createElement("td");
         tdFF.appendChild(inpFullForm);
         tr.appendChild(tdFF);
 
-        const tdMean = document.createElement("td");
-        tdMean.appendChild(inpMeaning);
-        tr.appendChild(tdMean);
-
         const tdDesc = document.createElement("td");
-        tdDesc.appendChild(inpDesc);
+        tdDesc.style.whiteSpace = "normal";
+        tdDesc.style.width = "100%";
+        tdDesc.appendChild(taDesc);
         tr.appendChild(tdDesc);
 
         const tdAct = document.createElement("td");
@@ -2972,25 +3383,34 @@
       }
       table.appendChild(tbody);
       wrap.appendChild(table);
+      requestAnimationFrame(() => {
+        for (const ta of textareas) autoSizeTextarea(ta);
+      });
     }
 
     async function openDescModal() {
       el("descModalStatus").className = "upload-status";
       el("descModalStatus").textContent = "Loading column descriptions...";
       el("descTableWrap").replaceChildren();
+      if (el("descSearchInput")) el("descSearchInput").value = "";
       descModal.showModal();
       try {
         const res = await fetch("/api/ontology/descriptions");
         const data = await readJsonSafe(res);
         if (!res.ok) throw new Error(data.detail || "Failed to load descriptions");
+        allDescItems = data.items || [];
         updateDescBadge(data.low_confidence_count || 0);
         el("descModalSummary").textContent = `${data.low_confidence_count || 0} low-confidence (<80%) · ${data.total_count || 0} total`;
         el("descModalStatus").textContent = "Edit any row and press Enter or click Save to update Ontology & KG.";
-        renderDescTable(data.items || []);
+        filterAndRenderDescTable();
       } catch (err) {
         el("descModalStatus").className = "upload-status err";
         el("descModalStatus").textContent = `Load error: ${err.message}`;
       }
+    }
+
+    if (el("descSearchInput")) {
+      el("descSearchInput").addEventListener("input", filterAndRenderDescTable);
     }
 
     el("openDescModalBtn").addEventListener("click", openDescModal);
@@ -3109,15 +3529,37 @@
       el("nodeInspector").style.display = "none";
     });
     el("findNodeBtn").addEventListener("click", performNodeSearch);
+    el("nodeSearch").addEventListener("input", updateNodeSearchDropdown);
     el("nodeSearch").addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
+      const dd = el("nodeSearchDropdown");
+      const items = dd ? dd.querySelectorAll(".node-search-item") : [];
+      if (e.key === "ArrowDown" && items.length > 0) {
+        e.preventDefault();
+        nodeDropdownIdx = (nodeDropdownIdx + 1) % items.length;
+        items.forEach((b, i) => b.classList.toggle("active", i === nodeDropdownIdx));
+        items[nodeDropdownIdx].scrollIntoView({ block: "nearest" });
+      } else if (e.key === "ArrowUp" && items.length > 0) {
+        e.preventDefault();
+        nodeDropdownIdx = (nodeDropdownIdx - 1 + items.length) % items.length;
+        items.forEach((b, i) => b.classList.toggle("active", i === nodeDropdownIdx));
+        items[nodeDropdownIdx].scrollIntoView({ block: "nearest" });
+      } else if (e.key === "Escape") {
+        if (dd) dd.style.display = "none";
+      } else if (e.key === "Enter") {
         e.preventDefault();
         performNodeSearch();
+      }
+    });
+    document.addEventListener("click", (e) => {
+      const sg = el("nodeSearch") && el("nodeSearch").closest(".search-group");
+      if (sg && !sg.contains(e.target) && el("nodeSearchDropdown")) {
+        el("nodeSearchDropdown").style.display = "none";
       }
     });
 
     init3DGraph();
     loadAllData();
+    loadChatHistory();
     window.addEventListener("beforeunload", () => {
       if (graphInstance && typeof graphInstance._destructor === "function") {
         try { graphInstance._destructor(); } catch (_) {}

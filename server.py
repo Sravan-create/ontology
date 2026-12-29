@@ -2,6 +2,8 @@ import os
 import math
 import json
 import shutil
+import sqlite3
+import threading
 import importlib.util
 from typing import Optional
 import pandas as pd
@@ -29,6 +31,7 @@ app = FastAPI(title="Flight Ops Ontology & Knowledge Graph Studio")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 # In-memory application state
+STATE_LOCK = threading.RLock()
 STATE = {
     "excel_path": engine.DEFAULT_EXCEL_PATH,
     "source_paths": [engine.DEFAULT_EXCEL_PATH],
@@ -123,6 +126,11 @@ def startup_event():
 class AskRequest(BaseModel):
     question: str
     model: Optional[str] = None
+    session_id: Optional[str] = "default"
+
+
+class ChatResetRequest(BaseModel):
+    session_id: Optional[str] = "default"
 
 
 class ModelRequest(BaseModel):
@@ -206,17 +214,40 @@ def list_tables():
 
 @app.get("/api/table/{table_name}")
 def get_table_rows(table_name: str, limit: int = 200):
-    dfs = STATE["dfs"] or {}
-    if table_name not in dfs:
-        raise HTTPException(status_code=404, detail=f"Table '{table_name}' not found.")
-    df = dfs[table_name]
     safe_limit = max(1, min(limit, 1000))
-    return {
-        "name": table_name,
-        "total_rows": int(len(df)),
-        "columns": [str(c) for c in df.columns],
-        "rows": _serialize_df_rows(df.head(safe_limit)),
-    }
+    with STATE_LOCK:
+        dfs = STATE["dfs"] or {}
+        if table_name in dfs:
+            df = dfs[table_name]
+            return {
+                "name": table_name,
+                "total_rows": int(len(df)),
+                "columns": [str(c) for c in df.columns],
+                "rows": _serialize_df_rows(df.head(safe_limit)),
+            }
+
+    # Validated sqlite_master fallback when STATE["dfs"] was refreshed/reloaded
+    try:
+        conn = sqlite3.connect(engine.DB_PATH)
+        cur = conn.cursor()
+        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name = ?", (table_name,))
+        row = cur.fetchone()
+        if not row:
+            conn.close()
+            raise HTTPException(status_code=404, detail=f"Table '{table_name}' not found.")
+        df = pd.read_sql_query(f'SELECT * FROM "{table_name}" LIMIT ?', conn, params=(safe_limit,))
+        total_rows = int(conn.execute(f'SELECT COUNT(*) FROM "{table_name}"').fetchone()[0])
+        conn.close()
+        return {
+            "name": table_name,
+            "total_rows": total_rows,
+            "columns": [str(c) for c in df.columns],
+            "rows": _serialize_df_rows(df),
+        }
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=404, detail=f"Table '{table_name}' not found.")
 
 
 @app.post("/api/model")
@@ -248,16 +279,32 @@ def ask_question(req: AskRequest):
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
+    with STATE_LOCK:
+        if STATE.get("pending_upload_paths"):
+            raise HTTPException(
+                status_code=409,
+                detail="Uploaded file(s) are pending. Please wait for 'Update Ontology & KG' to finish before asking.",
+            )
+        records_snap = STATE["records"]
+        vectors_snap = STATE["vectors"]
+        G_snap = STATE["G"]
+        dfs_snap = STATE["dfs"]
+        excel_src = str(STATE.get("excel_path") or "")
+
+    sid = (req.session_id or "default").strip() or "default"
+    chat_context, _, _ = engine.get_compact_chat_context(sid, db_path=engine.DB_PATH)
+
     try:
         res = engine.ask(
             q,
-            STATE["records"],
-            STATE["vectors"],
-            STATE["G"],
+            records_snap,
+            vectors_snap,
+            G_snap,
             db_path=engine.DB_PATH,
             verbose=False,
             model=target_model,
-            dfs=STATE["dfs"],
+            dfs=dfs_snap,
+            chat_context=chat_context,
         )
     except HTTPException:
         raise
@@ -271,7 +318,6 @@ def ask_question(req: AskRequest):
         columns = [str(c) for c in df.columns]
         rows = _serialize_df_rows(df)
 
-    excel_src = str(STATE.get("excel_path") or "")
     is_db_source = excel_src.startswith("mcp://")
     db_engine = None
     if is_db_source:
@@ -279,7 +325,7 @@ def ask_question(req: AskRequest):
         saved_conn = mcp_db._load_saved_connections().get(integ_id, {})
         db_engine = saved_conn.get("engine") or "postgresql"
 
-    return {
+    payload = {
         "question": res["question"],
         "mode": res["mode"],
         "model": res.get("model", engine.LLM_MODEL),
@@ -302,6 +348,47 @@ def ask_question(req: AskRequest):
         "kg_facts": res.get("kg_facts", []),
         "highlighted_nodes": res.get("highlighted_nodes", []),
     }
+
+    turn_meta = engine.save_chat_turn_and_maybe_summarize(
+        session_id=sid,
+        active_file=os.path.basename(excel_src) if excel_src else "",
+        question=q,
+        answer=payload["final_answer"],
+        agentic_details={
+            "mode": payload["mode"],
+            "model": payload["model"],
+            "sql": payload["sql"],
+            "columns": payload["columns"],
+            "rows": payload["rows"],
+            "agent_steps": payload["agent_steps"],
+            "verification": payload["verification"],
+            "token_usage": payload["token_usage"],
+            "sample_context": payload["sample_context"],
+            "retrieved_ontology": payload["retrieved_ontology"],
+            "relevant_ontology_ids": payload["relevant_ontology_ids"],
+            "retrieved_notes": payload["retrieved_notes"],
+            "kg_facts": payload["kg_facts"],
+            "highlighted_nodes": payload["highlighted_nodes"],
+        },
+        target_model=payload["model"],
+        db_path=engine.DB_PATH,
+    )
+    payload["session_id"] = sid
+    payload["turn_index"] = turn_meta["turn_index"]
+    payload["summarized"] = turn_meta["summarized"]
+    return payload
+
+
+@app.get("/api/chat/history")
+def api_chat_history(session_id: str = "default"):
+    return engine.get_chat_history(session_id, db_path=engine.DB_PATH)
+
+
+@app.post("/api/chat/reset")
+def api_chat_reset(req: Optional[ChatResetRequest] = None):
+    sid = (req.session_id if req and req.session_id else "default").strip() or "default"
+    engine.reset_chat_session(sid, db_path=engine.DB_PATH)
+    return {"status": "reset", "session_id": sid}
 
 
 @app.get("/api/graph/ontology")

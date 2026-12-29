@@ -782,6 +782,7 @@ def build_ontology_from_connected_db(integration_id: str, table_names: Optional[
         vectors = np.zeros((len(records), 768), dtype=np.float64)
 
     _STATE_REF["excel_path"] = f"mcp://{integration_id}"
+    _STATE_REF["source_paths"] = [f"mcp://{integration_id}"]
     _STATE_REF["dfs"] = dfs
     _STATE_REF["records"] = records
     _STATE_REF["vectors"] = vectors
