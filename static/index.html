@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Flight Ops Ontology &amp; 3D Knowledge Graph Studio</title>
+  <title>Agentic Ops Ontology &amp; 3D Knowledge Graph Studio</title>
   <script src="https://unpkg.com/three@0.147.0/build/three.min.js"></script>
   <script src="https://unpkg.com/three-spritetext@1.6.5/dist/three-spritetext.min.js"></script>
   <script src="https://unpkg.com/3d-force-graph@1.73.4/dist/3d-force-graph.min.js"></script>
@@ -1027,9 +1027,9 @@
   <div class="app-shell">
     <header>
       <div class="brand">
-        <div class="brand-mark">FO</div>
+        <div class="brand-mark">AO</div>
         <div class="brand-text">
-          <h1>Flight Ops Ontology &amp; 3D Knowledge Graph</h1>
+          <h1>Agentic Ops Ontology &amp; 3D Knowledge Graph</h1>
           <span>Agentic AIOps &amp; Semantic Reasoning Studio</span>
         </div>
       </div>
@@ -1046,6 +1046,7 @@
         </label>
         <span class="pill">KG: <strong id="statKG">-</strong></span>
         <span id="ingestTokenPill" class="pill" style="display:none;" title="Schema + Ontology + KG Build Tokens">Build Tokens: <strong id="statBuildTokens">-</strong></span>
+        <button id="openDescModalBtn" class="btn btn-sm" type="button">Description <span id="descLowConfBadge" class="badge badge-review" style="display:none;">0</span></button>
         <button id="openMcpDbModalBtn" class="btn btn-sm" type="button">MCP Database</button>
         <button id="openUploadModalBtn" class="btn btn-sm" type="button">Upload Workbook</button>
         <button id="toggleDeckBtn" class="btn btn-deck btn-sm" type="button">Ontology &amp; KG 3D</button>
@@ -1057,7 +1058,7 @@
       <main class="main-pane">
         <section class="card">
           <div class="card-title">
-            <span>Ask Flight Ops AI</span>
+            <span>Ask Agentic Ops AI</span>
             <span id="askStatus" style="font-size:11px; color:var(--accent); text-transform:none;"></span>
           </div>
           <form id="askForm" class="ask-row">
@@ -1065,7 +1066,7 @@
               id="questionInput"
               class="ask-input"
               type="text"
-              placeholder="Ask anything (e.g. Which carrier has the worst average departure delay?)"
+              placeholder="Ask anything about your active ontology &amp; data..."
               autocomplete="off"
               required
             />
@@ -1219,6 +1220,24 @@
       </div>
 
       <div id="ingestionReportArea" style="display:none; flex-direction:column; gap:12px;"></div>
+    </div>
+  </dialog>
+
+  <!-- ONTOLOGY COLUMN DESCRIPTIONS & CONFIDENCE MODAL -->
+  <dialog id="descModal" class="upload-dialog" style="width:min(1040px, 95vw);" aria-labelledby="descModalTitle">
+    <div class="modal-header">
+      <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+        <h2 id="descModalTitle">Ontology Column Meanings &amp; Descriptions</h2>
+        <span id="descModalSummary" class="pill">Loading...</span>
+      </div>
+      <div style="display:flex; gap:8px; align-items:center;">
+        <button id="saveAllDescBtn" class="btn btn-primary btn-sm" type="button">Save All</button>
+        <button id="closeDescModalBtn" class="btn btn-sm" type="button">Close</button>
+      </div>
+    </div>
+    <div class="modal-body">
+      <div id="descModalStatus" class="upload-status"></div>
+      <div id="descTableWrap" class="table-wrap" style="margin-top:0;"></div>
     </div>
   </dialog>
 
@@ -1766,13 +1785,14 @@
     function showInspector(node) {
       const baseTitle = node.label || node.id;
       const ffSuffix = (node.full_form && node.full_form !== baseTitle) ? ` — ${node.full_form}` : "";
-      el("inspTitle").textContent = `${baseTitle}${ffSuffix} (${node.type})`;
+      const nodeType = node.type || "Node";
+      el("inspTitle").textContent = `${baseTitle}${ffSuffix} (${nodeType})`;
 
       const sumEl = el("inspSummary");
       sumEl.replaceChildren();
 
       const addField = (labelText, valueText) => {
-        if (!valueText) return;
+        if (valueText === undefined || valueText === null || valueText === "") return;
         const box = document.createElement("div");
         box.className = "insp-field";
         const lbl = document.createElement("span");
@@ -1781,22 +1801,48 @@
         box.appendChild(lbl);
         const val = document.createElement("div");
         val.style.whiteSpace = "pre-wrap";
-        val.textContent = valueText;
+        val.textContent = String(valueText);
         box.appendChild(val);
         sumEl.appendChild(box);
       };
 
+      if (typeof node.confidence === "number") {
+        addField("Confidence", `${node.confidence}%`);
+      }
       if (node.full_form && node.full_form !== baseTitle) {
         addField("Full Form", String(node.full_form));
       }
       if (node.meaning) {
         addField("Meaning / Context", String(node.meaning));
       }
+      if (node.description) {
+        addField("Description", String(node.description));
+      }
+      if (node.context) {
+        addField("Operational Context", String(node.context));
+      }
+      if (node.what_it_does) {
+        addField("What It Does", String(node.what_it_does));
+      }
+      if (Array.isArray(node.relations) && node.relations.length > 0) {
+        const relLines = node.relations.slice(0, 12).map((r) => {
+          const arrow = r.direction === "in" ? "<-" : "->";
+          return `${arrow} [${r.rel || "REL"}] ${r.target_label || r.target_id || ""} (${r.target_type || ""})`;
+        });
+        addField(`Relations (${node.relations.length})`, relLines.join("\n"));
+      }
+      if (Array.isArray(node.held_nodes) && node.held_nodes.length > 0) {
+        const heldLines = node.held_nodes.slice(0, 15).map((h) => `${h.label || h.id} (${h.type || "Node"})`);
+        addField(`Held Nodes (${node.held_nodes.length})`, heldLines.join(", "));
+      } else if (Array.isArray(node.kg_nodes) && node.kg_nodes.length > 0) {
+        addField(`Associated KG Nodes (${node.kg_nodes.length})`, node.kg_nodes.join(", "));
+      }
       if (node.column_semantics && typeof node.column_semantics === "object") {
         const entries = Object.entries(node.column_semantics).map(([col, info]) => {
           const ff = info && info.full_form ? info.full_form : col;
           const m = info && info.meaning ? ` — ${info.meaning}` : "";
-          return `${col} -> ${ff}${m}`;
+          const c = info && typeof info.confidence === "number" ? ` [${info.confidence}%]` : "";
+          return `${col} -> ${ff}${c}${m}`;
         });
         if (entries.length > 0) {
           addField(`Columns & Full Forms (${entries.length})`, entries.join("\n"));
@@ -1808,9 +1854,6 @@
         if (entries.length > 0) {
           addField(`Full-Form Columns (${entries.length})`, entries.join("\n"));
         }
-      }
-      if (Array.isArray(node.kg_nodes) && node.kg_nodes.length > 0) {
-        addField(`Associated KG Nodes (${node.kg_nodes.length})`, node.kg_nodes.join(", "));
       }
 
       const clean = {};
@@ -1940,8 +1983,58 @@
       }
     }
 
+    let activeFileName = "";
+
+    function updateDescBadge(count) {
+      const badge = el("descLowConfBadge");
+      if (!badge) return;
+      const n = Number(count || 0);
+      if (n > 0) {
+        badge.textContent = String(n);
+        badge.style.display = "inline-block";
+      } else {
+        badge.style.display = "none";
+      }
+    }
+
+    function updateQuestionPlaceholder(questions, fileName) {
+      const input = el("questionInput");
+      if (!input) return;
+      const firstQ = Array.isArray(questions) && questions.length > 0 && questions[0] && questions[0].question
+        ? String(questions[0].question).trim()
+        : "";
+      if (firstQ) {
+        const sample = firstQ.length > 90 ? firstQ.slice(0, 87) + "..." : firstQ;
+        input.placeholder = `Ask anything (e.g. ${sample})`;
+      } else if (fileName) {
+        input.placeholder = `Ask anything about ${fileName}...`;
+      } else {
+        input.placeholder = "Ask anything about your active ontology & data...";
+      }
+    }
+
+    function renderDemoChips(items) {
+      const chips = el("demoChips");
+      chips.replaceChildren();
+      for (const item of items || []) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "chip";
+        btn.textContent = item.q_id ? `${item.q_id}: ${item.question}` : item.question;
+        btn.title = item.trap || "";
+        // Populate input ONLY — do NOT auto-submit
+        btn.addEventListener("click", () => {
+          el("questionInput").value = item.question;
+          el("questionInput").focus();
+        });
+        chips.appendChild(btn);
+      }
+    }
+
     function applyState(state) {
+      activeFileName = state.file_name || "";
       el("statFile").textContent = state.file_name;
+      el("nodeInspector").style.display = "none";
 
       const models = (state.available_models && state.available_models.length > 0)
         ? state.available_models
@@ -1959,6 +2052,7 @@
       }
 
       el("statKG").textContent = `${state.kg_nodes} nodes · ${state.kg_edges} edges`;
+      updateDescBadge(state.low_confidence_count || 0);
 
       currentTablesMap = state.tables || {};
       const tableParts = Object.entries(currentTablesMap).map(([k, v]) => `${k} (${v})`);
@@ -1974,21 +2068,9 @@
         }
       }
 
-      const chips = el("demoChips");
-      chips.replaceChildren();
-      for (const item of state.sample_questions || []) {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "chip";
-        btn.textContent = item.q_id ? `${item.q_id}: ${item.question}` : item.question;
-        btn.title = item.trap || "";
-        // Populate input ONLY — do NOT auto-submit
-        btn.addEventListener("click", () => {
-          el("questionInput").value = item.question;
-          el("questionInput").focus();
-        });
-        chips.appendChild(btn);
-      }
+      const sampleQs = state.sample_questions || [];
+      renderDemoChips(sampleQs);
+      updateQuestionPlaceholder(sampleQs, activeFileName);
     }
 
     async function loadAllData() {
@@ -2727,6 +2809,10 @@
         if (!res.ok) throw new Error(data.detail || "Request failed");
         stopProcessingAnimation();
         renderAnswer(data);
+        if (Array.isArray(data.followup_questions) && data.followup_questions.length > 0) {
+          renderDemoChips(data.followup_questions);
+          updateQuestionPlaceholder(data.followup_questions, activeFileName);
+        }
         el("askStatus").textContent = "";
       } catch (err) {
         stopProcessingAnimation();
@@ -2746,6 +2832,175 @@
     });
     uploadModal.addEventListener("click", (e) => {
       if (e.target === uploadModal) uploadModal.close();
+    });
+
+    // Description Editor Modal
+    const descModal = el("descModal");
+    let descRowInputs = [];
+
+    async function saveDescriptionRows(updates) {
+      if (!updates || updates.length === 0) return;
+      el("descModalStatus").className = "upload-status";
+      el("descModalStatus").textContent = `Saving ${updates.length} description(s) & re-embedding Ontology...`;
+      el("saveAllDescBtn").disabled = true;
+      try {
+        const res = await fetch("/api/ontology/descriptions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ updates }),
+        });
+        const data = await readJsonSafe(res);
+        if (!res.ok) throw new Error(data.detail || "Save failed");
+        updateDescBadge(data.low_confidence_count || 0);
+        renderDescTable(data.items || []);
+        el("descModalSummary").textContent = `${data.low_confidence_count || 0} low-confidence (<80%) · ${(data.items || []).length} total`;
+        el("descModalStatus").textContent = `Saved ${data.updated_count} column(s) and updated Ontology/KG.`;
+        await loadAllData();
+      } catch (err) {
+        el("descModalStatus").className = "upload-status err";
+        el("descModalStatus").textContent = `Save error: ${err.message}`;
+      } finally {
+        el("saveAllDescBtn").disabled = false;
+      }
+    }
+
+    function renderDescTable(items) {
+      const wrap = el("descTableWrap");
+      wrap.replaceChildren();
+      descRowInputs = [];
+
+      const sorted = [...(items || [])].sort((a, b) => (a.confidence ?? 100) - (b.confidence ?? 100));
+      if (sorted.length === 0) {
+        const empty = document.createElement("div");
+        empty.style.padding = "16px";
+        empty.style.color = "var(--muted)";
+        empty.textContent = "No ontology column descriptions available.";
+        wrap.appendChild(empty);
+        return;
+      }
+
+      const table = document.createElement("table");
+      table.className = "excel-table";
+      const thead = document.createElement("thead");
+      const headRow = document.createElement("tr");
+      for (const colLabel of ["Table / Column", "Confidence", "Full Form", "Meaning", "Description", "Action"]) {
+        const th = document.createElement("th");
+        th.scope = "col";
+        th.textContent = colLabel;
+        headRow.appendChild(th);
+      }
+      thead.appendChild(headRow);
+      table.appendChild(thead);
+
+      const tbody = document.createElement("tbody");
+      for (const item of sorted) {
+        const conf = Number(item.confidence ?? 100);
+        const isLow = conf < 80;
+        const tr = document.createElement("tr");
+        if (isLow) {
+          tr.style.background = "#fffbeb";
+        }
+
+        const tdCol = document.createElement("td");
+        tdCol.style.fontWeight = "600";
+        tdCol.textContent = `${item.table}.${item.column}`;
+        tr.appendChild(tdCol);
+
+        const tdConf = document.createElement("td");
+        const confBadge = document.createElement("span");
+        confBadge.className = "badge " + (isLow ? "badge-review" : "badge-verified");
+        confBadge.textContent = `${conf}%`;
+        tdConf.appendChild(confBadge);
+        tr.appendChild(tdConf);
+
+        const makeInput = (val, placeholder) => {
+          const inp = document.createElement("input");
+          inp.type = "text";
+          inp.className = "ask-input";
+          inp.style.padding = "5px 8px";
+          inp.style.fontSize = "12px";
+          inp.style.minWidth = "150px";
+          inp.value = val || "";
+          inp.placeholder = placeholder || "";
+          return inp;
+        };
+
+        const inpFullForm = makeInput(item.full_form, "Full form...");
+        const inpMeaning = makeInput(item.meaning, "Meaning...");
+        const inpDesc = makeInput(item.description, "Description...");
+
+        const getRowPayload = () => ({
+          table: item.table,
+          column: item.column,
+          full_form: inpFullForm.value.trim(),
+          meaning: inpMeaning.value.trim(),
+          description: inpDesc.value.trim(),
+        });
+
+        for (const inp of [inpFullForm, inpMeaning, inpDesc]) {
+          inp.addEventListener("keydown", (e) => {
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              saveDescriptionRows([getRowPayload()]);
+            }
+          });
+        }
+
+        const tdFF = document.createElement("td");
+        tdFF.appendChild(inpFullForm);
+        tr.appendChild(tdFF);
+
+        const tdMean = document.createElement("td");
+        tdMean.appendChild(inpMeaning);
+        tr.appendChild(tdMean);
+
+        const tdDesc = document.createElement("td");
+        tdDesc.appendChild(inpDesc);
+        tr.appendChild(tdDesc);
+
+        const tdAct = document.createElement("td");
+        const saveBtn = document.createElement("button");
+        saveBtn.type = "button";
+        saveBtn.className = "btn btn-xs btn-primary";
+        saveBtn.textContent = "Save";
+        saveBtn.addEventListener("click", () => saveDescriptionRows([getRowPayload()]));
+        tdAct.appendChild(saveBtn);
+        tr.appendChild(tdAct);
+
+        descRowInputs.push(getRowPayload);
+        tbody.appendChild(tr);
+      }
+      table.appendChild(tbody);
+      wrap.appendChild(table);
+    }
+
+    async function openDescModal() {
+      el("descModalStatus").className = "upload-status";
+      el("descModalStatus").textContent = "Loading column descriptions...";
+      el("descTableWrap").replaceChildren();
+      descModal.showModal();
+      try {
+        const res = await fetch("/api/ontology/descriptions");
+        const data = await readJsonSafe(res);
+        if (!res.ok) throw new Error(data.detail || "Failed to load descriptions");
+        updateDescBadge(data.low_confidence_count || 0);
+        el("descModalSummary").textContent = `${data.low_confidence_count || 0} low-confidence (<80%) · ${data.total_count || 0} total`;
+        el("descModalStatus").textContent = "Edit any row and press Enter or click Save to update Ontology & KG.";
+        renderDescTable(data.items || []);
+      } catch (err) {
+        el("descModalStatus").className = "upload-status err";
+        el("descModalStatus").textContent = `Load error: ${err.message}`;
+      }
+    }
+
+    el("openDescModalBtn").addEventListener("click", openDescModal);
+    el("closeDescModalBtn").addEventListener("click", () => descModal.close());
+    descModal.addEventListener("click", (e) => {
+      if (e.target === descModal) descModal.close();
+    });
+    el("saveAllDescBtn").addEventListener("click", () => {
+      const updates = descRowInputs.map((fn) => fn());
+      saveDescriptionRows(updates);
     });
 
     async function uploadSelectedFiles() {

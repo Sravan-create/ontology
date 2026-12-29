@@ -151,6 +151,7 @@ def _state_payload():
         "tables": {name: int(len(df)) for name, df in dfs.items()},
         "kg_nodes": int(G.number_of_nodes()) if G is not None else 0,
         "kg_edges": int(G.number_of_edges()) if G is not None else 0,
+        "low_confidence_count": engine.get_ontology_descriptions(dfs, STATE.get("custom_ontology"))["low_confidence_count"],
         "sample_questions": STATE["sample_questions"],
     }
 
@@ -240,12 +241,12 @@ def ask_question(req: AskRequest):
     if not q:
         raise HTTPException(status_code=400, detail="Question cannot be empty.")
 
-    target_model = req.model.strip() if req.model else None
-    if target_model and target_model not in engine.ALLOWED_MODELS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unsupported model '{target_model}'. Allowed: {list(engine.ALLOWED_MODELS)}",
-        )
+    target_model = None
+    if req.model and req.model.strip():
+        try:
+            target_model = engine.resolve_model_choice(req.model)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     try:
         res = engine.ask(
@@ -291,6 +292,7 @@ def ask_question(req: AskRequest):
         "final_answer": res.get("final_answer", ""),
         "agent_steps": res.get("agent_steps", []),
         "verification": res.get("verification"),
+        "followup_questions": res.get("followup_questions", []),
         "token_usage": res.get("token_usage"),
         "sample_context": res.get("sample_context", {}),
         "error": res.get("error"),
@@ -304,7 +306,73 @@ def ask_question(req: AskRequest):
 
 @app.get("/api/graph/ontology")
 def get_ontology_graph():
-    return engine.export_ontology_graph(STATE["dfs"] or {}, custom_ontology=STATE.get("custom_ontology"))
+    return engine.export_ontology_graph(
+        STATE["dfs"] or {},
+        custom_ontology=STATE.get("custom_ontology"),
+        G=STATE.get("G"),
+    )
+
+
+class DescriptionUpdateItem(BaseModel):
+    table: str
+    column: str
+    full_form: Optional[str] = None
+    meaning: Optional[str] = None
+    description: Optional[str] = None
+
+
+class DescriptionUpdateRequest(BaseModel):
+    updates: list[DescriptionUpdateItem]
+
+
+@app.get("/api/ontology/descriptions")
+def get_descriptions():
+    return engine.get_ontology_descriptions(STATE["dfs"] or {}, STATE.get("custom_ontology"))
+
+
+@app.post("/api/ontology/descriptions")
+def update_descriptions(req: DescriptionUpdateRequest):
+    dfs = STATE["dfs"] or {}
+    for u in req.updates:
+        if u.table not in dfs:
+            raise HTTPException(status_code=404, detail=f"Table '{u.table}' not found.")
+        if u.column not in dfs[u.table].columns:
+            raise HTTPException(status_code=400, detail=f"Column '{u.column}' not found in '{u.table}'.")
+
+    custom_ont, records, vectors, updated_count = engine.apply_ontology_description_updates(
+        [u.model_dump() if hasattr(u, "model_dump") else u.dict() for u in req.updates],
+        dfs,
+        STATE.get("custom_ontology"),
+        STATE.get("G"),
+        STATE.get("records"),
+        STATE.get("vectors"),
+        llm_model=engine.LLM_MODEL,
+    )
+    STATE["custom_ontology"] = custom_ont
+    STATE["records"] = records
+    STATE["vectors"] = vectors
+
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "source_paths": STATE.get("source_paths") or [STATE["excel_path"]],
+                    "sample_questions": STATE.get("sample_questions") or [],
+                    "custom_ontology": custom_ont,
+                },
+                f,
+                indent=2,
+            )
+    except Exception:
+        pass
+
+    desc_payload = engine.get_ontology_descriptions(dfs, custom_ont)
+    return {
+        "status": "updated",
+        "updated_count": updated_count,
+        "low_confidence_count": desc_payload["low_confidence_count"],
+        "items": desc_payload["items"],
+    }
 
 
 @app.get("/api/graph/kg")
@@ -388,7 +456,7 @@ def update_ontology_and_kg(req: Optional[UpdateRequest] = None):
     return {
         "status": "updated",
         "state": _state_payload(),
-        "ontology": engine.export_ontology_graph(STATE["dfs"], custom_ontology=STATE.get("custom_ontology")),
+        "ontology": engine.export_ontology_graph(STATE["dfs"], custom_ontology=STATE.get("custom_ontology"), G=STATE.get("G")),
         "kg": engine.export_kg_graph(STATE["G"]),
         "ingestion_report": ingestion_report,
     }
