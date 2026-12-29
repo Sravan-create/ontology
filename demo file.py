@@ -177,6 +177,9 @@ def _sum_usage(*usages: dict) -> dict:
     return {"input_tokens": inp, "output_tokens": out, "total_tokens": tot}
 
 
+_OPENAI_QUOTA_EXHAUSTED = False
+
+
 def _get_openai_client() -> OpenAI:
     global _openai_client
     if _openai_client is None:
@@ -186,6 +189,7 @@ def _get_openai_client() -> OpenAI:
         _openai_client = OpenAI(
             api_key=key,
             base_url=os.getenv("OPENAI_API_BASE", "https://api.openai.com/v1"),
+            max_retries=0,
         )
     return _openai_client
 
@@ -259,9 +263,22 @@ def _call_agent_llm_with_usage(
     num_predict: int = 800,
 ) -> tuple[dict, dict]:
     """Call ingestion agent LLM (Anthropic / OpenAI / vLLM / Ollama) without leaking to OpenAI when Claude/Gemma is chosen."""
-    global _OLLAMA_REACHABLE
+    global _OLLAMA_REACHABLE, _OPENAI_QUOTA_EXHAUSTED
     target_model = model or LLM_MODEL
-    if target_model.startswith("anthropic:") or target_model.startswith("openai:") or target_model.startswith("gemma:"):
+    if target_model.startswith("openai:"):
+        if not _OPENAI_QUOTA_EXHAUSTED:
+            try:
+                res, usage = _call_llm_with_usage(system_prompt, user_prompt, model=target_model, num_predict=num_predict)
+                return res, {**usage, "model": target_model}
+            except Exception as exc:
+                msg = str(exc).lower()
+                if "429" in msg or "quota" in msg or "credits" in msg:
+                    _OPENAI_QUOTA_EXHAUSTED = True
+        gemma_model = f"gemma:{LOCAL_LLM_MODEL}"
+        res, usage = _call_llm_with_usage(system_prompt, user_prompt, model=gemma_model, num_predict=num_predict)
+        return res, {**usage, "model": gemma_model}
+
+    if target_model.startswith("anthropic:") or target_model.startswith("gemma:"):
         res, usage = _call_llm_with_usage(system_prompt, user_prompt, model=target_model, num_predict=num_predict)
         return res, {**usage, "model": target_model}
 
@@ -783,15 +800,15 @@ def _profile_schema_and_ddl(
             "sample_rows": sample_rows,
         })
 
+    compact_preview = _compact_agent_context(dfs)
     system_prompt = (
-        f"You are a {dialect_name} Schema Profiler & DDL Generator. "
-        "Given table schemas and 3 sample rows per table, return ONLY valid JSON with keys:\n"
+        f"You are a {dialect_name} Schema Profiler. "
+        "Given compact table schemas and sample rows, return ONLY valid JSON with key:\n"
         "- 'tables': list of objects, each with 'table' (str), 'primary_key' (str or null), "
-        "'description' (str), 'columns' (list of {'name': str, 'pg_type': str}), "
-        "'foreign_keys' (list of {'column': str, 'ref_table': str, 'ref_column': str}).\n"
-        f"- 'postgres_ddl': clean {dialect_name} SQL string containing CREATE TABLE statements for all tables."
+        "'description' (1 short sentence), and "
+        "'foreign_keys' (list of {'column': str, 'ref_table': str, 'ref_column': str})."
     )
-    user_prompt = f"Profile these tables and generate {dialect_name} DDL:\n{json.dumps(preview_payload, default=str)[:18000]}"
+    user_prompt = f"Profile these {len(dfs)} tables:\n{json.dumps(compact_preview, default=str)[:12000]}"
 
     postgres_ddl = det_ddl
     schema_summary = det_summary
@@ -799,7 +816,7 @@ def _profile_schema_and_ddl(
     usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "model": "deterministic"}
 
     try:
-        prof, usage = _call_agent_llm_with_usage(system_prompt, user_prompt, model=ingest_model, num_predict=900)
+        prof, usage = _call_agent_llm_with_usage(system_prompt, user_prompt, model=ingest_model, num_predict=600)
         if isinstance(prof.get("postgres_ddl"), str) and "CREATE TABLE" in prof["postgres_ddl"].upper():
             postgres_ddl = prof["postgres_ddl"].strip()
 
@@ -1481,14 +1498,19 @@ def export_ontology_graph(dfs: dict, custom_ontology: list[dict] = None) -> dict
                 if not iid or iid in existing_ids:
                     continue
                 if item.get("kind") == "table" and iid in dfs:
-                    nodes.append({
+                    aliases = item.get("column_aliases") or {}
+                    cols_list = [aliases.get(str(c), str(c)) for c in dfs[iid].columns]
+                    node_obj = {
                         "id": iid,
                         "type": "Table",
                         "label": f"{iid} ({len(dfs[iid])} rows)",
                         "row_count": len(dfs[iid]),
-                        "columns": list(dfs[iid].columns),
+                        "columns": cols_list,
                         "description": item.get("content", ""),
-                    })
+                    }
+                    if aliases:
+                        node_obj["column_aliases"] = aliases
+                    nodes.append(node_obj)
                     for fk in item.get("foreign_keys", []):
                         ref_t = fk.get("ref_table")
                         if ref_t:
@@ -1513,8 +1535,17 @@ def export_ontology_graph(dfs: dict, custom_ontology: list[dict] = None) -> dict
                 "description": f"Columns: {', '.join(df.columns)}",
             })
         if custom_ontology:
+            nodes_by_id = {n["id"]: n for n in nodes}
             for item in custom_ontology:
                 if item.get("kind") == "table":
+                    t_node = nodes_by_id.get(item.get("id"))
+                    if t_node is not None:
+                        if item.get("content"):
+                            t_node["description"] = item["content"]
+                        aliases = item.get("column_aliases") or {}
+                        if aliases:
+                            t_node["columns"] = [aliases.get(c, c) for c in t_node["columns"]]
+                            t_node["column_aliases"] = aliases
                     for fk in item.get("foreign_keys", []):
                         ref_t = fk.get("ref_table")
                         if ref_t and ref_t in dfs:
@@ -2181,11 +2212,14 @@ def _compute_column_profile(df: pd.DataFrame, cols: list) -> dict:
                     "max": _json_safe_value(non_null.max()),
                 }
                 continue
-        non_null_txt = s.dropna().astype(str)
-        top_vals = [v[:40] for v in non_null_txt.value_counts().head(6).index.tolist()]
+        non_null_txt = s.dropna().astype(str).str.strip()
+        non_empty_txt = non_null_txt[non_null_txt != ""]
+        vc = non_empty_txt.value_counts().head(6)
+        top_vals = [v[:40] for v in vc.index.tolist()]
         profile[col_name] = {
             "type": "text",
-            "distinct": int(non_null_txt.nunique()),
+            "non_null_count": int(len(non_empty_txt)),
+            "distinct": int(non_empty_txt.nunique()),
             "top_values": top_vals,
         }
     return profile
@@ -2256,6 +2290,8 @@ def ask(
     verbose: bool = True,
     model: str = None,
     dfs: dict = None,
+    live_sql_fn=None,
+    db_dialect: str = "sqlite",
 ) -> dict:
     target_model = model or LLM_MODEL
     zero_usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
@@ -2364,13 +2400,29 @@ def ask(
     selected_rules_text = "\n".join(all_rules_by_id[r][3] for r in selected_rules) if selected_rules else "None"
     notes_text = "\n".join(item["content"] for item in notes_slice) if notes_slice else "None"
 
+    dialect_label = _DB_DIALECT_LABELS.get((db_dialect or "sqlite").lower(), "SQLite")
+    is_live_db = live_sql_fn is not None and (db_dialect or "sqlite").lower() != "sqlite"
+    dialect_rules = (
+        f"- 'sql': a SINGLE valid {dialect_label} SELECT query if mode == 'sql', else null "
+        "(NEVER return multiple semicolon-separated queries; use CTEs or UNION ALL if combining results). "
+        + (
+            "IMPORTANT PostgreSQL rules: ALWAYS double-quote mixed-case table and column identifiers (e.g. \"ReadersDetails\".\"readerName\"), "
+            "and cast timestamp/date columns with `CAST(col AS TEXT) LIKE '2024-04%'` (never `LIKE` on uncast timestamps, and never use SQLite `date('now')`).\n"
+            if (db_dialect or "").lower() == "postgresql"
+            else "Always use valid native syntax for the target database (never SQLite-only functions).\n"
+            if is_live_db
+            else ""
+        )
+    )
+    selected_ontology_text = "\n".join(item["content"] for item in ontology_slice if item["kind"] == "table")
+
     system_prompt = (
-        "You are a Flight Ops & Enterprise Data Assistant using SQLite and a Knowledge Graph. "
+        f"You are a Flight Ops & Enterprise Data Assistant using {dialect_label} and a Knowledge Graph. "
         "Return ONLY valid JSON with keys:\n"
         "- 'mode': 'sql' (for counts, averages, percentages, rankings, joins, filtering), "
         "'kg' (for root-cause / multi-hop turnaround chain + unstructured ops_notes reasoning), "
         "or 'unanswerable' (ONLY if the requested entity, device, metric, or concept does NOT exist in the selected tables/columns — NEVER substitute a different concept, e.g. do NOT treat an animal 'rfid' tag column as 'RFID readers', and NEVER use 'unanswerable' just because a date/filter value is outside `[min, max]` or has 0 matching rows: when the columns exist, ALWAYS use mode == 'sql' and run the SELECT query).\n"
-        "- 'sql': a SINGLE valid SQLite SELECT query if mode == 'sql', else null (NEVER return multiple semicolon-separated queries; use CTEs or UNION ALL if combining results).\n"
+        f"{dialect_rules}"
         "- 'answer': concise direct answer if mode == 'kg' or mode == 'unanswerable' (for 'unanswerable', state clearly which requested data/column is missing from the loaded tables), else null. "
         "When mode == 'kg' for a root-cause question, trace the full causal chain from the earliest upstream event/ops_note through each flight leg (with delay mins) to the final outcome.\n"
         "If a question asks how something distorts a metric, include both the active-only and all-flights metrics in the SQL.\n"
@@ -2384,11 +2436,15 @@ def ask(
         "exact 'top_values' casing/codes for text filters, and numeric min/max). "
         "If today's date (`date('now')`) is outside `[min, max]`, anchor relative windows to the dataset's latest date "
         "`date((SELECT MAX(col) FROM tbl), '-6 days')` (never hardcode unrelated months or return NULL from `date('now')`).\n"
+        "Inspect `_column_profile` (`non_null_count`, `distinct`, and `top_values`) for each column: "
+        "if a column has `non_null_count == 0` or its `top_values` consist only of blank/punctuation/sentinel placeholders, "
+        "exclude those observed sentinel values in SQL when checking for real business values.\n"
         "Strictly obey ALL Ontology & KPI Rules (especially cancelled = 0, FAA > 15 / <= 15, and 100.0 * ... for percentages)."
     )
     user_prompt = f"""Question: {question}
 
---- SELECTED TABLES & 3 SAMPLE ROWS (PRUNED COLUMNS) ---
+--- SELECTED TABLES, DESCRIPTIONS & 3 SAMPLE ROWS (PRUNED COLUMNS) ---
+{selected_ontology_text}
 {json.dumps(sample_context, default=str)}
 
 --- SELECTED RULES ---
@@ -2464,18 +2520,21 @@ def ask(
         retried = False
         for attempt in range(2):
             try:
-                conn = sqlite3.connect(db_path)
-                stmts = [s.strip() for s in sql.split(";") if s.strip()]
-                if len(stmts) <= 1:
-                    res_df = pd.read_sql_query(stmts[0] if stmts else sql, conn)
+                if live_sql_fn is not None:
+                    res_df = live_sql_fn(sql)
                 else:
-                    frames = []
-                    for idx_s, stmt in enumerate(stmts, start=1):
-                        sub_df = pd.read_sql_query(stmt, conn)
-                        sub_df.insert(0, "result_part", f"Part {idx_s}")
-                        frames.append(sub_df)
-                    res_df = pd.concat(frames, ignore_index=True)
-                conn.close()
+                    conn = sqlite3.connect(db_path)
+                    stmts = [s.strip() for s in sql.split(";") if s.strip()]
+                    if len(stmts) <= 1:
+                        res_df = pd.read_sql_query(stmts[0] if stmts else sql, conn)
+                    else:
+                        frames = []
+                        for idx_s, stmt in enumerate(stmts, start=1):
+                            sub_df = pd.read_sql_query(stmt, conn)
+                            sub_df.insert(0, "result_part", f"Part {idx_s}")
+                            frames.append(sub_df)
+                        res_df = pd.concat(frames, ignore_index=True)
+                    conn.close()
                 # Auto-repair once if aggregate returned only NULL or 0 from a strict '=' string filter
                 is_zero_count = (
                     len(res_df) == 1
@@ -2517,7 +2576,7 @@ def ask(
                 agent_steps.append({
                     "step": "3-Sample Context & SQL/KG Generation",
                     "detail": (
-                        f"Generated & executed SQLite query via {target_model}"
+                        f"Generated & executed {'live ' + dialect_label if is_live_db else dialect_label} query via {target_model}"
                         + (" (after 1 retry)" if retried else "")
                         + f": {len(res_df)} row(s) returned."
                     ),

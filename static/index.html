@@ -1141,7 +1141,12 @@
   <dialog id="mcpDbModal" class="upload-dialog" aria-labelledby="mcpDbModalTitle">
     <div class="modal-header">
       <h2 id="mcpDbModalTitle">Natural Language MCP Database &amp; Ontology</h2>
-      <div style="display:flex; gap:8px; align-items:center;">
+      <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+        <select id="mcpBuildModelSelect" class="model-select" aria-label="Select DB Ontology Build Model" style="display:none;">
+          <option value="gemma:google/gemma-4-26B-A4B-it">Gemma 4 26B (Cloud vLLM)</option>
+          <option value="anthropic:claude-haiku-4-5-20251001">Claude Haiku 4.5 (Anthropic API)</option>
+          <option value="openai:gpt-4.1-mini">OpenAI (gpt-4.1-mini)</option>
+        </select>
         <button id="mcpBuildOntologyBtn" class="btn btn-primary btn-sm" type="button" style="display:none;">Build Ontology &amp; KG</button>
         <button id="mcpHistoryBtn" class="btn btn-sm" type="button">History (0)</button>
         <button id="mcpNewConnBtn" class="btn btn-sm" type="button">New Connection</button>
@@ -1857,6 +1862,16 @@
       }
 
       el("statKG").textContent = `${state.kg_nodes} nodes · ${state.kg_edges} edges`;
+
+      if (Array.isArray(state.active_mcp_connections) && mcpConnectedId && !state.active_mcp_connections.includes(mcpConnectedId)) {
+        mcpConnectedId = null;
+        mcpDraftId = null;
+        mcpDraftConn = null;
+        mcpSessions = [];
+        try { localStorage.removeItem(MCP_STORAGE_KEY); } catch {}
+        mcpMessages = [{ role: "assistant", content: mcpGreeting }];
+        if (el("ingestTokenPill")) el("ingestTokenPill").style.display = "none";
+      }
 
       currentTablesMap = state.tables || {};
       const tableParts = Object.entries(currentTablesMap).map(([k, v]) => `${k} (${v})`);
@@ -2624,8 +2639,19 @@
         const data = await readJsonSafe(res);
         if (!res.ok) throw new Error(data.detail || "Request failed");
         stopProcessingAnimation();
+        if (data.ontologyUpdated) {
+          if (data.ontology) graphData.ontology = data.ontology;
+          if (data.kg) graphData.kg = data.kg;
+          if (data.state) applyState(data.state);
+          shouldAutoFit = true;
+          renderActiveGraph();
+          if (activeView === "data" && activeTableName) loadDataSheet(activeTableName);
+          if (data.ingestion_report) renderIngestionReport(data.ingestion_report);
+        }
         renderAnswer(data);
-        el("askStatus").textContent = "";
+        el("askStatus").textContent = data.ontologyUpdated
+          ? (data.ontologyOnly ? "Ontology updated (database untouched)." : "DB updated & Ontology/KG refreshed.")
+          : "";
       } catch (err) {
         stopProcessingAnimation();
         el("askStatus").textContent = `Error: ${err.message}`;
@@ -2881,6 +2907,9 @@
 
     function renderMcpChat() {
       el("mcpBuildOntologyBtn").style.display = mcpConnectedId ? "inline-flex" : "none";
+      if (el("mcpBuildModelSelect")) {
+        el("mcpBuildModelSelect").style.display = mcpConnectedId ? "inline-flex" : "none";
+      }
       const box = el("mcpChatThread");
       box.replaceChildren();
       for (const m of mcpMessages) {
@@ -2905,6 +2934,53 @@
           bubble.style.border = "1px solid var(--border)";
         }
         bubble.textContent = String(m.content || "");
+
+        if (m.showBuildModelPicker) {
+          const pickerRow = document.createElement("div");
+          pickerRow.style.display = "flex";
+          pickerRow.style.alignItems = "center";
+          pickerRow.style.gap = "8px";
+          pickerRow.style.flexWrap = "wrap";
+          pickerRow.style.marginTop = "8px";
+
+          const sel = document.createElement("select");
+          sel.className = "model-select";
+          sel.setAttribute("aria-label", "Select Ontology & KG Build Model");
+          const opts = [
+            ["gemma:google/gemma-4-26B-A4B-it", "Gemma 4 26B (Cloud vLLM)"],
+            ["anthropic:claude-haiku-4-5-20251001", "Claude Haiku 4.5 (Anthropic API)"],
+            ["openai:gpt-4.1-mini", "OpenAI (gpt-4.1-mini)"],
+          ];
+          for (const [val, label] of opts) {
+            const o = document.createElement("option");
+            o.value = val;
+            o.textContent = label;
+            sel.appendChild(o);
+          }
+          if (el("mcpBuildModelSelect")) {
+            sel.value = el("mcpBuildModelSelect").value;
+          }
+          sel.addEventListener("change", () => {
+            if (el("mcpBuildModelSelect")) {
+              el("mcpBuildModelSelect").value = sel.value;
+            }
+          });
+
+          const buildBtn = document.createElement("button");
+          buildBtn.type = "button";
+          buildBtn.className = "btn btn-primary btn-sm";
+          buildBtn.textContent = "Build Ontology & KG";
+          buildBtn.addEventListener("click", async () => {
+            if (el("mcpBuildModelSelect")) {
+              el("mcpBuildModelSelect").value = sel.value;
+            }
+            await buildOntologyAndReturnToMain(mcpConnectedId, m.dbLabel || mcpConnectedId);
+          });
+
+          pickerRow.appendChild(sel);
+          pickerRow.appendChild(buildBtn);
+          bubble.appendChild(pickerRow);
+        }
 
         if (m.permissionReport) {
           const perm = document.createElement("div");
@@ -3002,20 +3078,52 @@
 
     async function buildOntologyAndReturnToMain(integrationId, dbLabel) {
       if (!integrationId) return;
+      const buildModel = el("mcpBuildModelSelect") ? el("mcpBuildModelSelect").value : "gemma:google/gemma-4-26B-A4B-it";
       el("mcpBuildOntologyBtn").disabled = true;
-      mcpMessages.push({
+      const progressMsg = {
         role: "assistant",
-        content: "Building Ontology & Knowledge Graph from connected database tables...",
-      });
+        content: `Starting Ontology & Knowledge Graph build using ${MODEL_LABELS[buildModel] || buildModel}...`,
+      };
+      mcpMessages.push(progressMsg);
       renderMcpChat();
       try {
-        const res = await fetch("/api/mcp/db/ontology", {
+        const res = await fetch("/api/mcp/db/ontology/stream", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ integrationId }),
+          body: JSON.stringify({ integrationId, model_choice: buildModel }),
         });
-        const ontData = await readJsonSafe(res);
-        if (!res.ok) throw new Error(ontData.detail || "Ontology build failed");
+        if (!res.ok) {
+          const errData = await readJsonSafe(res);
+          throw new Error(errData.detail || "Ontology build failed");
+        }
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let ontData = null;
+        const lines = [progressMsg.content];
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const parts = buffer.split("\n");
+          buffer = parts.pop() || "";
+          for (const part of parts) {
+            const trimmed = part.trim();
+            if (!trimmed) continue;
+            const evt = JSON.parse(trimmed);
+            if (evt.type === "progress") {
+              lines.push(`• ${evt.message}`);
+              progressMsg.content = lines.join("\n");
+              renderMcpChat();
+            } else if (evt.type === "error") {
+              throw new Error(evt.detail || "Ontology build failed");
+            } else if (evt.type === "done") {
+              ontData = evt.result;
+            }
+          }
+        }
+        if (!ontData) throw new Error("No final result received from ontology builder.");
         applyOntologyUpdateFromDb(ontData);
         await loadAllData();
         if (ontData.ingestion_report) {
@@ -3069,6 +3177,7 @@
             draftConnection: mcpDraftConn,
             connectedIntegrationId: mcpConnectedId,
             history: mcpMessages.slice(-20).map((m) => ({ role: m.role, content: m.content })),
+            model_choice: el("mcpBuildModelSelect") ? el("mcpBuildModelSelect").value : null,
           }),
         });
         const data = await readJsonSafe(res);
@@ -3082,13 +3191,25 @@
           renderMcpChat();
 
           if (data.permissionReport && data.integrationId) {
-            await buildOntologyAndReturnToMain(data.integrationId, data.permissionReport.databaseName);
+            mcpMessages.push({
+              role: "assistant",
+              content: "Select the model to build your Ontology & Knowledge Graph:",
+              showBuildModelPicker: true,
+              dbLabel: data.permissionReport.databaseName,
+            });
+            saveMcpSession();
+            renderMcpChat();
             return;
           }
           if (data.ontologyBuilt && data.ontologyResult) {
             applyOntologyUpdateFromDb({ ...data.ontologyResult, state: data.ontologyResult.state });
             await loadAllData();
-            el("mcpDbModal").close();
+            if (data.ontologyResult.ingestion_report) {
+              renderIngestionReport(data.ontologyResult.ingestion_report);
+            }
+            if (!data.keepModalOpen) {
+              el("mcpDbModal").close();
+            }
           }
         } else {
           mcpDraftId = data.draftId || null;

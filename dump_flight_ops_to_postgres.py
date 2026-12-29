@@ -14,11 +14,18 @@ import re
 import sys
 import pandas as pd
 
+def _normalize_dsn(dsn: str) -> str:
+    s = (dsn or "").strip()
+    if s.lower().startswith(("postgres://", "postgresql://")) and " " in s:
+        return s.replace(" ", "%20")
+    return s
+
+
 try:
     import psycopg
 
     def _connect(dsn: str):
-        return psycopg.connect(dsn)
+        return psycopg.connect(_normalize_dsn(dsn))
 
     _USE_PSYCOPG2 = False
 except ImportError:
@@ -26,7 +33,7 @@ except ImportError:
     from psycopg2.extras import execute_values
 
     def _connect(dsn: str):
-        return psycopg2.connect(dsn)
+        return psycopg2.connect(_normalize_dsn(dsn))
 
     _USE_PSYCOPG2 = True
 
