@@ -957,8 +957,9 @@ def _compact_agent_context(dfs: dict) -> list[dict]:
                 "type": prof[c]["type"],
                 "is_dead_column": prof[c]["is_dead_column"],
                 "requires_trim_upper": prof[c]["requires_trim_upper"],
+                "normalized_distinct": prof[c]["normalized_distinct"],
                 "sentinels_detected": prof[c]["sentinels_detected"],
-                "top_values": prof[c]["top_values"][:4],
+                "top_values": prof[c]["top_values"],
             }
             for c in cols
         }
@@ -992,7 +993,7 @@ def _subagent_ontology_builder(
         "return ONLY valid JSON with keys:\n"
         "- 'tables': list of {'id': table_name, 'label': table_name, 'synonyms': [str], 'description': str}\n"
         "- 'column_semantics': {table_name: {orig_col: {'full_form': str, 'is_short_form': bool, 'meaning': str, 'synonyms': [str]}}} "
-        "(for EVERY column, infer a clear human-readable full_form if short-form/opaque like 'a','b','g' or 'uom', and explain what data it contains from sample_rows/top_values)\n"
+        "(for EVERY column, carefully inspect `column_stats[col]['top_values']` (top 6 real values), `normalized_distinct`, and `sample_rows` to infer a precise human-readable `full_form` and `meaning`: e.g. NOS/CASE/MTR/KG/LTR/PCS = Unit of Measure (UOM); IG16/IG201/SDL/UTS = Product Group Code; 4-5 distinct org codes like EAFP/NJFP/KBPL = Legal Entity / Organization; alphanumeric codes like MECH001340 = Item / Material Code; long uppercase product names = Item Description; dead columns = Unused / Empty Column)\n"
         "- 'concepts': 3-5 logical domain concepts {'id': 'concept_...', 'label': str, 'targets': [table_name], 'description': str}\n"
         "- 'rules': 3-5 KPI/domain rules {'id': 'rule_...', 'label': str, 'targets': [table_name], 'content': str}\n"
         "- 'suggested_questions': 5 specific, answerable questions grounded in the actual column meanings & sample rows: "
