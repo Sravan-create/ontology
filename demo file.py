@@ -2797,6 +2797,7 @@ def _verifier_data_grounding(
     notes_slice: list[dict],
     verifier_model: str,
     sample_context: dict = None,
+    chat_context: str = "",
 ) -> tuple[dict, dict]:
     """Agent 2: Data Grounding Verifier with shared sample_context."""
     if mode == "sql":
@@ -2813,14 +2814,16 @@ def _verifier_data_grounding(
     else:
         notes_text = "\n".join(n.get("content", "") for n in notes_slice)
         evidence = f"KG Facts:\n{chr(10).join(kg_facts[:25])}\n\nOps Notes:\n{notes_text}"
+        if chat_context:
+            evidence = f"CONVERSATION HISTORY:\n{chat_context[:1500]}\n\n{evidence}"
 
     ctx_str = _compact_profile_for_verifier(sample_context, max_chars=2400)
     sys_p = (
         "You are Agent 2 (Data Grounding Verifier). Check:\n"
         "(1) Decompose question into all sub-questions/metrics; flag WARN (score <= 55, failure_type: 'missing_subquestion') if final_answer omits or leaves any sub-question ungrounded.\n"
-        "(2) If mode == 'unanswerable' or final_answer claims no data/records, verify against raw evidence & _column_profile; if matching non-dead columns or rows exist, flag WARN (score <= 30, failure_type: 'false_no_data').\n"
+        "(2) If mode == 'unanswerable' or final_answer claims no data/records, verify against raw evidence & _column_profile (and CONVERSATION HISTORY if asking about prior turns); if matching info exists, flag WARN (score <= 30, failure_type: 'false_no_data').\n"
         "(3) Flag WARN if final_answer cites sentinel strings ('-', 'TBD', 'N/A', 'LEGACY_NULL') as real entities or un-normalized duplicate categories.\n"
-        "(4) Check zero hallucinated numbers, IDs, or claims.\n"
+        "(4) Check zero hallucinated numbers, IDs, or claims (answers grounded in CONVERSATION HISTORY are valid).\n"
         "Return ONLY valid JSON: {'status': 'PASS'|'WARN', 'score': int 0-100, 'failure_type': null|'missing_subquestion'|'false_no_data'|'hallucination', 'detail': '1 short sentence', 'corrected_answer': null|str}"
     )
     usr_p = (
@@ -2866,6 +2869,7 @@ def _verifier_logic_trap_critic(
     sample_context: dict = None,
     res_row_count: int = None,
     all_table_names: list[str] = None,
+    chat_context: str = "",
 ) -> tuple[dict, dict]:
     """Agent 3: Logic & Trap Critic with shared profile digest."""
     ctx_str = _compact_profile_for_verifier(sample_context, max_chars=2400)
@@ -2881,7 +2885,7 @@ def _verifier_logic_trap_critic(
         "(f) OVER-FILTERING CHECK: if Returned Row Count is 0 AND SQL has unrequested filters (e.g. isActive = 1), flag WARN (score <= 65, failure_type: 'false_no_data'),\n"
         "(g) SEMANTIC COLUMN FIDELITY: verify every column in SQL against full_form and meaning; flag WARN (score <= 30, failure_type: 'wrong_column') if a dead/unused or mismatched column is used,\n"
         "(h) STRING NORMALIZATION & SENTINELS: verify UPPER(TRIM(col)) when trim_upper=true and full sentinel exclusion ('unnormalized_string'/'missing_sentinel'),\n"
-        "(i) FALSE NO-DATA REFUSAL: if mode == 'unanswerable' or 0 rows when relevant non-dead columns exist in profile, flag WARN (score <= 25, failure_type: 'false_no_data').\n"
+        "(i) FALSE NO-DATA REFUSAL: if mode == 'unanswerable' or 0 rows when relevant non-dead columns exist in profile (or when CONVERSATION HISTORY answers a meta-question about prior turns), flag WARN (score <= 25, failure_type: 'false_no_data').\n"
         "Return ONLY valid JSON: {'status': 'PASS'|'WARN', 'score': int 0-100, 'failure_type': null|'wrong_column'|'missing_subquestion'|'unnormalized_string'|'missing_sentinel'|'false_no_data'|'logic_error', 'detail': '1 short sentence'}"
     )
     if mode == "sql":
@@ -2890,11 +2894,12 @@ def _verifier_logic_trap_critic(
         artifact = f"UNANSWERABLE REFUSAL:\n{final_answer}"
     else:
         artifact = f"KG Causal Answer:\n{final_answer}"
+    hist_block = f"\n\nConversation History:\n{chat_context[:1200]}" if chat_context else ""
     usr_p = (
         f"Question: {question}\n{artifact}\n\n"
         f"Available Tables in Ontology: {tables_info}\n\n"
         f"Shared Profile Digest:\n{ctx_str}\n\n"
-        f"Ontology & Rules:\n{ontology_text[:1500]}"
+        f"Ontology & Rules:\n{ontology_text[:1500]}{hist_block}"
     )
     try:
         out, usage = _call_llm_with_usage(sys_p, usr_p, model=verifier_model, num_predict=200)
@@ -2937,6 +2942,7 @@ def _run_verifier_swarm(
     sample_context: dict = None,
     all_table_names: list[str] = None,
     table_cols_map: dict[str, list[str]] = None,
+    chat_context: str = "",
 ) -> tuple[dict, str, dict]:
     """Run 3 specialist verifier agents in parallel using exact target_model."""
     verifier_model = resolve_model_choice(target_model)
@@ -2949,11 +2955,11 @@ def _run_verifier_swarm(
         )
         f2 = pool.submit(
             _verifier_data_grounding,
-            question, mode, final_answer, res_df, kg_facts, notes_slice, verifier_model, sample_context,
+            question, mode, final_answer, res_df, kg_facts, notes_slice, verifier_model, sample_context, chat_context,
         )
         f3 = pool.submit(
             _verifier_logic_trap_critic,
-            question, mode, sql, final_answer, ontology_text, verifier_model, sample_context, res_row_count, all_table_names,
+            question, mode, sql, final_answer, ontology_text, verifier_model, sample_context, res_row_count, all_table_names, chat_context,
         )
         a1 = f1.result()
         a2, u2 = f2.result()
@@ -3132,12 +3138,12 @@ def _run_router_step(
         "You are an Ontology Router. Given a compact JSON catalog of tables (with column full_forms, meanings, and synonyms) "
         "and domain rules, select ONLY the tables and rules needed to answer the question. "
         "Return ONLY valid JSON: {\"tables\": [str], \"rules\": [str], \"mode\": \"sql\"|\"kg\"|\"unanswerable\", \"reason\": str|null}. "
-        "Use 'kg' ONLY for multi-hop turnaround/root-cause questions needing ops_notes; "
+        "Use 'kg' for multi-hop turnaround/root-cause questions needing ops_notes OR when CONVERSATION HISTORY is provided and the user asks about previous queries, earlier turns, or conversation history (NEVER choose 'unanswerable' for conversation-history meta-questions when CONVERSATION HISTORY is present); "
         "use 'sql' for counts, averages, percentages, rankings, filtering, joins whenever relevant tables/columns exist; "
-        "use 'unanswerable' ONLY if the requested concept truly does not exist in ANY table."
+        "use 'unanswerable' ONLY if the requested concept truly does not exist in ANY table or CONVERSATION HISTORY."
     )
     fb_block = f"\n\n--- ORCHESTRATOR ADVISOR FEEDBACK ---\n{advisor_feedback}" if advisor_feedback else ""
-    ctx_block = f"\n\n--- PRIOR CONVERSATION CONTEXT ---\n{chat_context}" if chat_context else ""
+    ctx_block = f"\n\n--- CONVERSATION HISTORY (PRIOR CONVERSATION CONTEXT) ---\n{chat_context}" if chat_context else ""
     step1_usr = (
         f"Question: {question}\n"
         f"Entities detected: {entities}\n"
@@ -3248,11 +3254,16 @@ def _run_sql_kg_generator(
         "(4) Never use a column with `is_dead_column: true` (`real_non_null_count == 0`) as a primary answer column. "
         "If today's date (`date('now')`) is outside `[min, max]`, anchor relative windows to the dataset's latest date "
         "`date((SELECT MAX(col) FROM tbl), '-6 days')`.\n"
+        "CONVERSATION HISTORY RULE: When CONVERSATION HISTORY (Prior Summary + Recent Turns) is provided and the user asks about previous queries, answers, or turns (e.g., 'first query', '2 turns ago', 'earlier question'), use mode='kg' (sql=null) and answer DIRECTLY from CONVERSATION HISTORY. NEVER claim 'I do not have access to your previous conversation history' when CONVERSATION HISTORY is present.\n"
         "Strictly obey ALL Ontology & KPI Rules (especially cancelled = 0, FAA > 15 / <= 15, and 100.0 * ... for percentages)."
     )
     fb_block = f"\n\n--- ORCHESTRATOR ADVISOR FEEDBACK ---\n{advisor_feedback}" if advisor_feedback else ""
-    compact_chat = chat_context[-2000:] if chat_context and len(chat_context) > 2000 else chat_context
-    ctx_block = f"\n\n--- PRIOR CONVERSATION CONTEXT ---\n{compact_chat}\n" if compact_chat else ""
+    compact_chat = (
+        f"{chat_context[:1200]}\n...\n{chat_context[-1200:]}"
+        if chat_context and len(chat_context) > 2500
+        else chat_context
+    )
+    ctx_block = f"\n\n--- CONVERSATION HISTORY (PRIOR CONVERSATION CONTEXT) ---\n{compact_chat}\n" if compact_chat else ""
     sample_json = json.dumps(sample_context, default=str)
     if len(sample_json) > 20000 and isinstance(sample_context, dict):
         trimmed_ctx = {}
@@ -3516,9 +3527,12 @@ def _generate_followup_questions(
     schema_summary = []
     for tname, cols in list(table_cols_map.items())[:8]:
         t_sem = (col_sem_by_table or {}).get(tname, {})
+        active_cols = [c for c in cols if not t_sem.get(c, {}).get("is_dead_column", False)]
+        if not active_cols:
+            continue
         c_desc = [
             f"{c} ({t_sem[c]['full_form']})" if t_sem.get(c, {}).get("full_form") and t_sem[c]["full_form"] != c else str(c)
-            for c in cols[:20]
+            for c in active_cols[:20]
         ]
         schema_summary.append({"table": tname, "columns": c_desc})
 
@@ -3530,6 +3544,7 @@ def _generate_followup_questions(
         "You are an Analytics Copilot. Given the user's current question, answer, and active schema, "
         "generate exactly 5 concise, high-value follow-up questions that are strictly answerable using ONLY the listed tables & columns "
         "(do not invent tables/columns, do not repeat the current question). "
+        "ONLY suggest questions using non-empty active columns listed above; NEVER ask about dead/empty columns. "
         "Return ONLY valid JSON: {\"followup_questions\": [{\"question\": str, \"trap\": str}]}."
     )
     usr_p = (
@@ -3810,7 +3825,8 @@ def save_chat_turn_and_maybe_summarize(
         prev_summary, recent_turns, _ = get_compact_chat_context(sid, db_path=db_path)
         sys_s = (
             "You are a Conversation Summarizer. Merge the prior summary and the latest 8 Q&A turns into a concise, "
-            "factual summary (<= 150 words) preserving key entities, metrics, and user intent. "
+            "factual summary (<= 180 words) that EXPLICITLY preserves: (1) Turn 1's exact first question, and "
+            "(2) each turn's question topic, key entities, metrics, and outcome so later meta-questions about earlier turns can be answered accurately. "
             'Return ONLY valid JSON: {"summary": "..."}.'
         )
         usr_s = f"Previous Summary & Recent Turns:\n{prev_summary}"
@@ -4059,6 +4075,7 @@ def ask(
         sample_context=sample_context,
         all_table_names=all_table_names,
         table_cols_map=table_cols_map,
+        chat_context=chat_context,
     )
 
     total_selected_cols = sum(len(table_cols_map.get(t, [])) for t in selected_tables)
@@ -4150,7 +4167,7 @@ def ask(
         if t_agent in ("router", "pruner", "sql_gen"):
             plan, res_df, err_str, u_g = _run_sql_kg_generator(
                 question, prelim_mode, unanswerable_reason, sample_context,
-                selected_rules_text, notes_text, selected_tables, kg_facts, db_path, target_model, advisor_feedback=fb,
+                selected_rules_text, notes_text, selected_tables, kg_facts, db_path, target_model, advisor_feedback=fb, chat_context=chat_context,
             )
             gen_usage = _sum_usage(gen_usage, u_g)
 
@@ -4185,6 +4202,7 @@ def ask(
             sample_context=sample_context,
             all_table_names=all_table_names,
             table_cols_map=table_cols_map,
+            chat_context=chat_context,
         )
         verifier_usage = _sum_usage(verifier_usage, u_v)
 
