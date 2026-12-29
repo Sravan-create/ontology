@@ -873,31 +873,102 @@ def _load_storage_backend(dfs: dict, db_path: str, postgres_ddl: str) -> str:
     return "SQLite (PostgreSQL DDL generated)"
 
 
+STANDARD_SENTINELS = {"", "n/a", "null", "-", "--", "tbd", "legacy_null", "none", "na"}
+
+
+def _is_sentinel_or_null(val) -> bool:
+    if val is None:
+        return True
+    try:
+        if pd.isna(val):
+            return True
+    except Exception:
+        pass
+    return str(val).strip().lower() in STANDARD_SENTINELS
+
+
+def _extract_smart_sample_rows(df: pd.DataFrame, max_rows: int = 6) -> list[dict]:
+    """Select up to 3 completely filled rows, or iteratively cover all non-dead columns."""
+    if df is None or df.empty:
+        return []
+    all_cols = list(df.columns)
+    n_cols = len(all_cols)
+    filled_cols: list[set] = []
+    non_dead_cols: set = set()
+    for _, row in df.iterrows():
+        fset = {c for c in all_cols if not _is_sentinel_or_null(row[c])}
+        filled_cols.append(fset)
+        non_dead_cols |= fset
+
+    full_indices = [i for i, fset in enumerate(filled_cols) if len(fset) == n_cols]
+    if full_indices:
+        picked = full_indices[:min(3, max_rows)]
+    else:
+        picked = []
+        uncovered = set(non_dead_cols)
+        used = set()
+        while uncovered and len(picked) < max_rows:
+            best_i = None
+            best_gain = -1
+            best_total = -1
+            for i, fset in enumerate(filled_cols):
+                if i in used:
+                    continue
+                gain = len(fset & uncovered)
+                tot = len(fset)
+                if gain > best_gain or (gain == best_gain and tot > best_total):
+                    best_gain = gain
+                    best_total = tot
+                    best_i = i
+            if best_i is None or best_gain <= 0:
+                break
+            picked.append(best_i)
+            used.add(best_i)
+            uncovered -= filled_cols[best_i]
+        if not picked:
+            picked = list(range(min(3, len(df))))
+
+    return [
+        {str(k): _json_safe_value(v) for k, v in df.iloc[i].items()}
+        for i in picked
+    ]
+
+
 def _compact_agent_context(dfs: dict) -> list[dict]:
-    """Build compact JSON context (capped cols/rows for wide/multi-sheet workbooks) to save tokens."""
+    """Build compact JSON context with smart-sampled rows + deterministic per-column stats."""
     many_tables = len(dfs) > 6
-    col_cap = 20 if many_tables else 40
-    row_cap = 1 if many_tables else 2
+    col_cap = 25 if many_tables else 40
+    row_cap = 2 if many_tables else 6
     ctx = []
     for tname, df in dfs.items():
         cols = [str(c) for c in df.columns[:col_cap]]
-        sample_rows = [
+        sub_df = df[cols]
+        prof = _compute_column_profile(sub_df, cols)
+        smart_rows = _extract_smart_sample_rows(sub_df, max_rows=row_cap)
+        trimmed_rows = [
             {
-                str(k): (
-                    str(_json_safe_value(v))[:60]
-                    if isinstance(_json_safe_value(v), str) and len(str(_json_safe_value(v))) > 60
-                    else _json_safe_value(v)
-                )
+                str(k): (str(v)[:60] if isinstance(v, str) and len(v) > 60 else v)
                 for k, v in row.items()
             }
-            for row in df[cols].head(row_cap).to_dict(orient="records")
+            for row in smart_rows
         ]
+        col_stats = {
+            c: {
+                "type": prof[c]["type"],
+                "is_dead_column": prof[c]["is_dead_column"],
+                "requires_trim_upper": prof[c]["requires_trim_upper"],
+                "sentinels_detected": prof[c]["sentinels_detected"],
+                "top_values": prof[c]["top_values"][:4],
+            }
+            for c in cols
+        }
         ctx.append({
             "table": tname,
             "rows": int(len(df)),
             "total_columns": int(len(df.columns)),
             "columns": cols,
-            "sample_rows": sample_rows,
+            "column_stats": col_stats,
+            "sample_rows": trimmed_rows,
         })
     return ctx
 
@@ -917,21 +988,24 @@ def _subagent_ontology_builder(
     compact_ctx = _compact_agent_context(dfs)
 
     system_prompt = (
-        "You are Sub-Agent A (Ontology Builder). Given compact table schemas (columns[:40] and 2 sample rows), "
+        "You are Sub-Agent A (Ontology Builder). Given table schemas, deterministic per-column stats, and smart-sampled rows, "
         "return ONLY valid JSON with keys:\n"
-        "- 'tables': list of {'id': table_name, 'label': table_name, 'synonyms': [str], 'description': str} (clarify what ID/code columns actually represent from sample rows, e.g. animal RFID tag ID vs RFID reader device)\n"
+        "- 'tables': list of {'id': table_name, 'label': table_name, 'synonyms': [str], 'description': str}\n"
+        "- 'column_semantics': {table_name: {orig_col: {'full_form': str, 'is_short_form': bool, 'meaning': str, 'synonyms': [str]}}} "
+        "(for EVERY column, infer a clear human-readable full_form if short-form/opaque like 'a','b','g' or 'uom', and explain what data it contains from sample_rows/top_values)\n"
         "- 'concepts': 3-5 logical domain concepts {'id': 'concept_...', 'label': str, 'targets': [table_name], 'description': str}\n"
         "- 'rules': 3-5 KPI/domain rules {'id': 'rule_...', 'label': str, 'targets': [table_name], 'content': str}\n"
-        "- 'suggested_questions': 5 specific, answerable questions grounded in the actual column names & sample rows: "
+        "- 'suggested_questions': 5 specific, answerable questions grounded in the actual column meanings & sample rows: "
         "[{'q_id': 'Q1', 'question': str, 'trap': str}, ...]\n"
         "- 'summary': 1-sentence summary of the ontology."
     )
     user_prompt = (
-        f"Tables:\n{json.dumps(compact_ctx, default=str)}\n\n"
+        f"Tables:\n{json.dumps(compact_ctx, default=str)[:14000]}\n\n"
         f"Overlapping Columns:\n{json.dumps(overlaps)[:800]}"
     )
 
     llm_tables = {}
+    llm_col_semantics = {}
     llm_concepts = []
     llm_rules = []
     suggested_questions = []
@@ -939,10 +1013,15 @@ def _subagent_ontology_builder(
     usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "model": "deterministic"}
 
     try:
-        resp, usage = _call_agent_llm_with_usage(system_prompt, user_prompt, model=ingest_model, num_predict=800)
+        resp, usage = _call_agent_llm_with_usage(system_prompt, user_prompt, model=ingest_model, num_predict=2400)
         for t in resp.get("tables", []):
             if isinstance(t, dict) and t.get("id"):
                 llm_tables[str(t["id"])] = t
+        raw_cs = resp.get("column_semantics", {})
+        if isinstance(raw_cs, dict):
+            for tname, cmap in raw_cs.items():
+                if isinstance(cmap, dict):
+                    llm_col_semantics[str(tname)] = cmap
         for c in resp.get("concepts", []):
             if isinstance(c, dict) and c.get("id") and c.get("label"):
                 llm_concepts.append({
@@ -986,6 +1065,31 @@ def _subagent_ontology_builder(
         })
 
     for sheet, df in dfs.items():
+        det_prof = _compute_column_profile(df, list(df.columns))
+        raw_t_cs = llm_col_semantics.get(sheet, {})
+        merged_cs = {}
+        full_forms_map = {}
+        for col in df.columns:
+            col_s = str(col)
+            p = det_prof.get(col_s, {})
+            lc = raw_t_cs.get(col_s, {}) if isinstance(raw_t_cs.get(col_s), dict) else {}
+            ff = str(lc.get("full_form") or col_s).strip()
+            is_sf = bool(lc.get("is_short_form", ff.lower() != col_s.lower()))
+            meaning = str(lc.get("meaning") or f"Column {col_s} in {sheet}").strip()
+            syns_c = lc.get("synonyms") if isinstance(lc.get("synonyms"), list) else []
+            merged_cs[col_s] = {
+                "full_form": ff,
+                "is_short_form": is_sf,
+                "meaning": meaning,
+                "synonyms": [str(x) for x in syns_c],
+                "is_dead_column": bool(p.get("is_dead_column", False)),
+                "requires_trim_upper": bool(p.get("requires_trim_upper", False)),
+                "sentinels_detected": list(p.get("sentinels_detected", [])),
+                "raw_distinct": int(p.get("raw_distinct", 0)),
+                "normalized_distinct": int(p.get("normalized_distinct", 0)),
+            }
+            full_forms_map[col_s] = ff
+
         if is_core_flight and sheet in known_cards:
             card = known_cards[sheet]
             records.append((card["label"], "table", card["label"], card["content"]))
@@ -993,11 +1097,17 @@ def _subagent_ontology_builder(
                 "id": card["label"],
                 "kind": "table",
                 "label": card["label"],
+                "meaning": card["content"],
                 "content": card["content"],
+                "column_semantics": merged_cs,
+                "columns_full_forms": full_forms_map,
             })
         else:
             lt = llm_tables.get(sheet, {})
-            cols_desc = ", ".join(f"{col} ({str(df[col].dtype)})" for col in df.columns)
+            cols_desc = ", ".join(
+                f"{col} ({full_forms_map[str(col)]}: {merged_cs[str(col)]['meaning'][:45]})"
+                for col in df.columns
+            )
             syns = ", ".join(lt.get("synonyms", [])) if isinstance(lt.get("synonyms"), list) else ""
             desc = lt.get("description") or table_meta.get(sheet, {}).get("description", "")
             content = f"Table: {sheet}. Rows: {len(df)}."
@@ -1012,8 +1122,11 @@ def _subagent_ontology_builder(
                 "id": sheet,
                 "kind": "table",
                 "label": sheet,
+                "meaning": desc,
                 "content": content,
                 "foreign_keys": fks,
+                "column_semantics": merged_cs,
+                "columns_full_forms": full_forms_map,
             })
 
     rules_count = 0
@@ -1087,11 +1200,13 @@ def _build_custom_kg(
     overlaps: list[dict],
     G: nx.DiGraph = None,
     is_core_flight: bool = False,
+    column_semantics: dict = None,
 ) -> tuple[nx.DiGraph, list[dict]]:
-    """Build connected entity-hub KG for non-core/arbitrary sheets."""
+    """Build connected entity-hub KG for non-core/arbitrary sheets with full_form & meaning."""
     if G is None:
         G = nx.DiGraph()
 
+    col_sem_all = column_semantics or {}
     base_cap = 60 if any(len(df) > 120 for df in dfs.values()) else 120
     MAX_KG_ROWS_PER_TABLE = max(12, min(base_cap, 300 // max(1, len(sheets)))) if len(sheets) > 6 else base_cap
     row_node_ids: dict[tuple[str, int], str] = {}
@@ -1105,16 +1220,23 @@ def _build_custom_kg(
         id_col = _pick_row_id_col(df, ncfg.get("id_col"))
         label_col = ncfg.get("label_col") if ncfg.get("label_col") in df.columns else id_col
         node_type = str(ncfg.get("node_type") or sheet)
+        t_sem = col_sem_all.get(sheet, {})
+        id_sem = t_sem.get(str(id_col), {})
         for idx, r in df.head(MAX_KG_ROWS_PER_TABLE).iterrows():
             raw_id = r[id_col]
-            val_str = str(raw_id).strip() if pd.notna(raw_id) else f"row_{idx}"
+            val_str = str(raw_id).strip() if not _is_sentinel_or_null(raw_id) else f"row_{idx}"
             nid = f"{sheet}#{idx}:{val_str}"
             props = {
                 (f"col_{k}" if str(k) in _RESERVED_NODE_KEYS else str(k)): _json_safe_value(v)
                 for k, v in r.items()
             }
-            lbl = str(r[label_col]).strip() if pd.notna(r[label_col]) else val_str
-            G.add_node(nid, type=node_type, label=lbl, **props)
+            lbl = str(r[label_col]).strip() if not _is_sentinel_or_null(r[label_col]) else val_str
+            node_attrs = dict(type=node_type, label=lbl, **props)
+            if id_sem.get("is_short_form") and id_sem.get("full_form"):
+                node_attrs["full_form"] = id_sem["full_form"]
+            if id_sem.get("meaning"):
+                node_attrs["meaning"] = id_sem["meaning"]
+            G.add_node(nid, **node_attrs)
             row_node_ids[(sheet, idx)] = nid
 
     # Connect inferred edges
@@ -1143,16 +1265,22 @@ def _build_custom_kg(
         if tname not in dfs or col not in dfs[tname].columns:
             return
         tdf = dfs[tname].head(MAX_KG_ROWS_PER_TABLE)
+        c_sem = col_sem_all.get(tname, {}).get(str(col), {})
+        hub_ff = c_sem.get("full_form") if c_sem.get("is_short_form") else None
+        hub_meaning = c_sem.get("meaning")
         for idx, row in tdf.iterrows():
             val = row.get(col)
-            if pd.isna(val):
+            if _is_sentinel_or_null(val):
                 continue
             sval = str(val).strip()
-            if not sval:
-                continue
             hub_id = f"{entity_type}:{sval}"
             if not G.has_node(hub_id):
-                G.add_node(hub_id, type=entity_type, label=sval)
+                hub_attrs = {"type": entity_type, "label": sval, "orig_col": str(col)}
+                if hub_ff:
+                    hub_attrs["full_form"] = hub_ff
+                if hub_meaning:
+                    hub_attrs["meaning"] = hub_meaning
+                G.add_node(hub_id, **hub_attrs)
             sid = row_node_ids.get((tname, idx))
             if sid and G.has_node(sid):
                 G.add_edge(sid, hub_id, rel=rel)
@@ -1311,6 +1439,32 @@ def load_workbook_with_agents(excel_path: str = DEFAULT_EXCEL_PATH, db_path: str
         (records, custom_ontology, ont_report, ont_usage) = fut_ont.result()
         (G, kg_report, kg_usage, kg_spec) = fut_kg.result()
 
+    # Attach column_semantics to G.graph and rebuild custom KG hub nodes with full_form & meaning
+    col_sem_by_table = {
+        c["id"]: c.get("column_semantics", {})
+        for c in custom_ontology
+        if c.get("kind") == "table" and c.get("column_semantics")
+    }
+    G.graph["column_semantics"] = col_sem_by_table
+    if not set(CORE_FLIGHT_SHEETS).issubset(dfs.keys()) and col_sem_by_table:
+        G, _ = _build_custom_kg(
+            dfs,
+            list(dfs.keys()),
+            kg_spec.get("inferred_nodes", {}),
+            kg_spec.get("inferred_edges", []),
+            kg_spec.get("entity_hubs", []),
+            kg_spec.get("overlaps", []),
+            G=nx.DiGraph(),
+            is_core_flight=False,
+            column_semantics=col_sem_by_table,
+        )
+        G.graph["column_semantics"] = col_sem_by_table
+
+    kg_node_sample = [str(n) for n in list(G.nodes())[:60]]
+    for card in custom_ontology:
+        if card.get("kind") == "table":
+            card["kg_nodes"] = kg_node_sample
+
     custom_ontology.append({"id": "__kg_spec__", "kind": "kg_spec", "kg_spec": kg_spec})
 
     # Stage 3: Re-embed all ontology cards & notes
@@ -1409,11 +1563,14 @@ def build_kg(dfs: dict, custom_ontology: list[dict] = None) -> nx.DiGraph:
                 G.add_edge(ref_id, nid, rel="HAS_NOTE")
     else:
         kg_spec = {}
+        col_sem_by_table = {}
         if custom_ontology:
             for item in custom_ontology:
                 if item.get("kind") == "kg_spec" and isinstance(item.get("kg_spec"), dict):
                     kg_spec = item["kg_spec"]
-                    break
+                elif item.get("kind") == "table" and item.get("column_semantics"):
+                    col_sem_by_table[item["id"]] = item["column_semantics"]
+        G.graph["column_semantics"] = col_sem_by_table
         _build_custom_kg(
             dfs,
             list(dfs.keys()),
@@ -1423,6 +1580,7 @@ def build_kg(dfs: dict, custom_ontology: list[dict] = None) -> nx.DiGraph:
             kg_spec.get("overlaps", []) or _detect_overlapping_columns(dfs),
             G=G,
             is_core_flight=False,
+            column_semantics=col_sem_by_table,
         )
 
     print(f"Built KG: {G.number_of_nodes()} nodes, {G.number_of_edges()} edges.")
@@ -1503,15 +1661,30 @@ def export_ontology_graph(dfs: dict, custom_ontology: list[dict] = None) -> dict
                     for target in item.get("targets", []):
                         links.append({"source": iid, "target": target, "rel": "GOVERNS"})
     else:
+        custom_by_id = {
+            item["id"]: item
+            for item in (custom_ontology or [])
+            if isinstance(item, dict) and item.get("kind") == "table" and item.get("id")
+        }
         for sheet, df in dfs.items():
-            nodes.append({
+            c_item = custom_by_id.get(sheet, {})
+            t_node = {
                 "id": sheet,
                 "type": "Table",
                 "label": f"{sheet} ({len(df)} rows)",
                 "row_count": len(df),
                 "columns": list(df.columns),
-                "description": f"Columns: {', '.join(df.columns)}",
-            })
+                "description": c_item.get("content") or f"Columns: {', '.join(df.columns)}",
+            }
+            if c_item.get("meaning"):
+                t_node["meaning"] = c_item["meaning"]
+            if c_item.get("column_semantics"):
+                t_node["column_semantics"] = c_item["column_semantics"]
+            if c_item.get("columns_full_forms"):
+                t_node["columns_full_forms"] = c_item["columns_full_forms"]
+            if c_item.get("kg_nodes"):
+                t_node["kg_nodes"] = c_item["kg_nodes"]
+            nodes.append(t_node)
         if custom_ontology:
             for item in custom_ontology:
                 if item.get("kind") == "table":
@@ -1906,6 +2079,8 @@ def _verifier_ontology_rule_auditor(
     kg_facts: list[str],
     entities: list[str],
     selected_rules: list[str] = None,
+    sample_context: dict = None,
+    res_df=None,
 ) -> dict:
     """Agent 1: Deterministic Ontology & KPI Rule Auditor (0ms)."""
     q_low = question.lower()
@@ -1924,6 +2099,43 @@ def _verifier_ontology_rule_auditor(
         if "rule_sqlite_math" in rules_set and any(w in q_low for w in ("percentage", "%")):
             if not re.search(r"100\.0|cast\s*\([^)]+as\s+real\)", sql_low):
                 issues.append("Missing float percentage scaling (100.0 * ...)")
+
+        # Dirty column normalization & sentinel checks from _column_profile
+        for _, tctx in (sample_context or {}).items():
+            if not isinstance(tctx, dict):
+                continue
+            cprof = tctx.get("_column_profile", {})
+            for col_name, stats in cprof.items():
+                if not isinstance(stats, dict):
+                    continue
+                col_pat = rf'\b{re.escape(col_name.lower())}\b'
+                if stats.get("requires_trim_upper"):
+                    has_group = bool(re.search(rf'group\s+by\s+[^;]*{col_pat}', sql_low))
+                    has_cdist = bool(re.search(rf'count\s*\(\s*distinct\s+[^)]*{col_pat}', sql_low))
+                    if has_group or has_cdist:
+                        has_norm = bool(re.search(rf'(?:upper|lower)\s*\(\s*trim\s*\(\s*["`]?{re.escape(col_name.lower())}["`]?\s*\)', sql_low))
+                        if not has_norm:
+                            issues.append(
+                                f"Column '{col_name}' has inconsistent casing/whitespace (raw_distinct={stats.get('raw_distinct')} > normalized_distinct={stats.get('normalized_distinct')}); wrap with UPPER(TRIM({col_name}))"
+                            )
+                sents = stats.get("sentinels_detected") or []
+                if sents and re.search(rf'{col_pat}\s+is\s+not\s+null', sql_low):
+                    non_empty_sents = [s.lower() for s in sents if s]
+                    if non_empty_sents and not any(s in sql_low for s in non_empty_sents):
+                        issues.append(
+                            f"Column '{col_name}' filters IS NOT NULL but omits detected sentinel values {sents}"
+                        )
+                norm_dist = stats.get("normalized_distinct")
+                if norm_dist and res_df is not None and not res_df.empty:
+                    if re.search(rf'count\s*\(\s*distinct\s+[^)]*{col_pat}', sql_low):
+                        for rcol in res_df.columns:
+                            if any(k in str(rcol).lower() for k in ("distinct", "count", "unique")):
+                                vals = pd.to_numeric(res_df[rcol], errors="coerce").dropna()
+                                if not vals.empty and (vals > norm_dist).any():
+                                    issues.append(
+                                        f"Returned distinct count ({int(vals.max())}) for '{col_name}' exceeds normalized_distinct ({norm_dist}); normalize with UPPER(TRIM({col_name})) and exclude sentinels"
+                                    )
+                                    break
         if issues:
             return {
                 "agent": "Ontology Rule Auditor",
@@ -2114,7 +2326,7 @@ def _run_verifier_swarm(
     with ThreadPoolExecutor(max_workers=3) as pool:
         f1 = pool.submit(
             _verifier_ontology_rule_auditor,
-            question, mode, sql, final_answer, kg_node_ids, kg_facts, entities, selected_rules,
+            question, mode, sql, final_answer, kg_node_ids, kg_facts, entities, selected_rules, sample_context, res_df,
         )
         f2 = pool.submit(
             _verifier_data_grounding,
@@ -2145,11 +2357,32 @@ def _run_verifier_swarm(
 
 
 def _compute_column_profile(df: pd.DataFrame, cols: list) -> dict:
-    """Compute compact dynamic column profile (date min/max, number min/max, text distinct + top_values)."""
+    """Compute compact dynamic column profile including raw/normalized distinct, sentinels, and dead-column flags."""
     profile = {}
     for c in cols:
         s = df[c]
         col_name = str(c)
+        raw_non_null = [v for v in s.tolist() if not (v is None or (isinstance(v, float) and np.isnan(v)) or pd.isna(v))]
+        sentinels_detected = sorted({str(v).strip() for v in raw_non_null if str(v).strip().lower() in STANDARD_SENTINELS})
+        real_vals = [str(v) for v in raw_non_null if str(v).strip().lower() not in STANDARD_SENTINELS]
+        real_non_null_count = len(real_vals)
+        is_dead_column = (real_non_null_count == 0)
+        raw_distinct = len(set(real_vals))
+        normalized_distinct = len({v.strip().upper() for v in real_vals})
+        requires_trim_upper = (raw_distinct > normalized_distinct)
+        top_vals = pd.Series(real_vals).value_counts().head(6).index.tolist() if real_vals else []
+        top_vals = [v[:40] for v in top_vals]
+
+        base_stats = {
+            "raw_distinct": raw_distinct,
+            "normalized_distinct": normalized_distinct,
+            "requires_trim_upper": requires_trim_upper,
+            "sentinels_detected": sentinels_detected,
+            "real_non_null_count": real_non_null_count,
+            "is_dead_column": is_dead_column,
+            "top_values": top_vals,
+        }
+
         if pd.api.types.is_datetime64_any_dtype(s):
             non_null = s.dropna()
             if not non_null.empty:
@@ -2157,21 +2390,21 @@ def _compute_column_profile(df: pd.DataFrame, cols: list) -> dict:
                     "type": "date",
                     "min": str(non_null.min())[:10],
                     "max": str(non_null.max())[:10],
+                    **base_stats,
                 }
                 continue
-        elif s.dtype == object:
-            non_null_str = s.dropna().astype(str)
-            if not non_null_str.empty and "date" in col_name.lower():
-                parsed = pd.to_datetime(non_null_str.head(100), errors="coerce").dropna()
-                if len(parsed) >= max(1, min(3, len(non_null_str))):
-                    full_parsed = pd.to_datetime(non_null_str, errors="coerce").dropna()
-                    if not full_parsed.empty:
-                        profile[col_name] = {
-                            "type": "date",
-                            "min": full_parsed.min().strftime("%Y-%m-%d"),
-                            "max": full_parsed.max().strftime("%Y-%m-%d"),
-                        }
-                        continue
+        elif s.dtype == object and real_vals and "date" in col_name.lower():
+            parsed = pd.to_datetime(pd.Series(real_vals[:100]), errors="coerce").dropna()
+            if len(parsed) >= max(1, min(3, len(real_vals))):
+                full_parsed = pd.to_datetime(pd.Series(real_vals), errors="coerce").dropna()
+                if not full_parsed.empty:
+                    profile[col_name] = {
+                        "type": "date",
+                        "min": full_parsed.min().strftime("%Y-%m-%d"),
+                        "max": full_parsed.max().strftime("%Y-%m-%d"),
+                        **base_stats,
+                    }
+                    continue
         if pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s):
             non_null = s.dropna()
             if not non_null.empty:
@@ -2179,14 +2412,12 @@ def _compute_column_profile(df: pd.DataFrame, cols: list) -> dict:
                     "type": "number",
                     "min": _json_safe_value(non_null.min()),
                     "max": _json_safe_value(non_null.max()),
+                    **base_stats,
                 }
                 continue
-        non_null_txt = s.dropna().astype(str)
-        top_vals = [v[:40] for v in non_null_txt.value_counts().head(6).index.tolist()]
         profile[col_name] = {
             "type": "text",
-            "distinct": int(non_null_txt.nunique()),
-            "top_values": top_vals,
+            **base_stats,
         }
     return profile
 
@@ -2196,9 +2427,11 @@ def _get_table_columns_and_samples(
     selected_cols_map: dict[str, list[str]],
     dfs: dict = None,
     db_path: str = DB_PATH,
+    column_semantics: dict = None,
 ) -> dict:
-    """Build {table: {col: [sample1, sample2, sample3], '_column_profile': {...}}} for ONLY selected columns."""
+    """Build {table: {col: [smart samples], '_column_profile': {...}}} for ONLY selected columns."""
     sample_context = {}
+    col_sem_all = column_semantics or {}
     conn = None
     try:
         if dfs is None:
@@ -2208,20 +2441,30 @@ def _get_table_columns_and_samples(
             if dfs is not None and t in dfs:
                 full_df = dfs[t]
                 valid_cols = [c for c in cols if c in full_df.columns] or list(full_df.columns)
-                sub = full_df[valid_cols].head(3)
+                sub_df = full_df[valid_cols]
             elif conn is not None:
                 sub_full = pd.read_sql_query(f'SELECT * FROM "{t}" LIMIT 3', conn)
                 valid_cols = [c for c in cols if c in sub_full.columns] or list(sub_full.columns)
                 col_sql = ", ".join(f'"{c}"' for c in valid_cols)
-                full_df = pd.read_sql_query(f'SELECT {col_sql} FROM "{t}"', conn)
-                sub = full_df.head(3)
+                sub_df = pd.read_sql_query(f'SELECT {col_sql} FROM "{t}"', conn)
             else:
                 continue
+            smart_rows = _extract_smart_sample_rows(sub_df, max_rows=6)
             sample_obj = {
-                str(c): [_json_safe_value(v) for v in sub[c].tolist()]
-                for c in sub.columns
+                str(c): [r.get(str(c)) for r in smart_rows]
+                for c in sub_df.columns
             }
-            sample_obj["_column_profile"] = _compute_column_profile(full_df, list(sub.columns))
+            cprof = _compute_column_profile(sub_df, list(sub_df.columns))
+            t_sem = col_sem_all.get(t, {})
+            for col_name, stats in cprof.items():
+                sem = t_sem.get(col_name, {})
+                if sem.get("full_form"):
+                    stats["full_form"] = sem["full_form"]
+                if sem.get("meaning"):
+                    stats["meaning"] = sem["meaning"]
+                if sem.get("synonyms"):
+                    stats["synonyms"] = sem["synonyms"]
+            sample_obj["_column_profile"] = cprof
             sample_context[t] = sample_obj
     finally:
         if conn is not None:
@@ -2267,53 +2510,75 @@ def ask(
     all_tables_by_id = {r[0]: r for r in records if r[1] == "table"}
     all_rules_by_id = {r[0]: r for r in records if r[1] == "rule"}
 
+    col_sem_by_table = G.graph.get("column_semantics", {}) if G is not None else {}
+
     # ---- STEP 1: Compact Ontology JSON Selection (NO sample rows) ----
-    catalog_tables = [
-        {
+    catalog_tables = []
+    for tid, rec in all_tables_by_id.items():
+        t_sem = col_sem_by_table.get(tid, {})
+        cols_meta = []
+        for col in table_cols_map.get(tid, []):
+            cs = t_sem.get(col, {})
+            if cs:
+                cols_meta.append({
+                    "name": col,
+                    "full_form": cs.get("full_form", col),
+                    "meaning": cs.get("meaning", ""),
+                    "synonyms": cs.get("synonyms", []),
+                })
+            else:
+                cols_meta.append(col)
+        catalog_tables.append({
             "table": tid,
             "summary": rec[3].split("Columns:")[0].strip(),
-            "columns": table_cols_map.get(tid, []),
-        }
-        for tid, rec in all_tables_by_id.items()
-    ]
+            "columns": cols_meta,
+        })
     catalog_rules = [
         {"id": rid, "label": rec[2], "rule": rec[3]}
         for rid, rec in all_rules_by_id.items()
     ]
-    step1_sys = (
-        "You are an Ontology Router. Given a compact JSON catalog of tables (with column names, no rows) "
-        "and domain rules, select ONLY the tables and rules needed to answer the question. "
-        "Return ONLY valid JSON: {\"tables\": [str], \"rules\": [str], \"mode\": \"sql\"|\"kg\"|\"unanswerable\", \"reason\": str|null}. "
-        "Use 'kg' ONLY for multi-hop turnaround/root-cause questions needing ops_notes; "
-        "use 'sql' for counts, averages, percentages, rankings, filtering, joins whenever relevant tables/columns exist "
-        "(NOTE: in scan/livestock tables like 'iotdatatagscan' or 'AnimalDetails', 'epc' and 'rfid' ARE valid animal/tag identifiers for counting scanned animals); "
-        "use 'unanswerable' ONLY if the requested concept truly does not exist in ANY table "
-        "(for example, asking for hardware 'RFID readers' when only an animal 'rfid' tag column exists and no 'ReadersDetails' table exists)."
-    )
-    step1_usr = (
-        f"Question: {question}\n"
-        f"Entities detected: {entities}\n"
-        f"Tables: {json.dumps(catalog_tables)}\n"
-        f"Rules: {json.dumps(catalog_rules)}"
-    )
     sel_usage = dict(zero_usage)
     selected_tables = []
     selected_rules = []
     prelim_mode = "sql"
     unanswerable_reason = None
-    try:
-        sel_json, sel_usage = _call_llm_with_usage(step1_sys, step1_usr, model=target_model, num_predict=220)
-        selected_tables = [t for t in sel_json.get("tables", []) if t in all_tables_by_id]
-        selected_rules = [r for r in sel_json.get("rules", []) if r in all_rules_by_id]
-        if sel_json.get("mode") in ("sql", "kg", "unanswerable"):
-            prelim_mode = sel_json["mode"]
-        if prelim_mode == "unanswerable":
-            unanswerable_reason = str(sel_json.get("reason") or "").strip() or None
-    except Exception:
-        pass
+
+    if len(all_tables_by_id) <= 3:
+        # Guardrail: for <= 3 tables, skip table pruning and include all tables
+        selected_tables = list(all_tables_by_id.keys())
+        selected_rules = list(all_rules_by_id.keys())[:4]
+    else:
+        step1_sys = (
+            "You are an Ontology Router. Given a compact JSON catalog of tables (with column full_forms, meanings, and synonyms) "
+            "and domain rules, select ONLY the tables and rules needed to answer the question. "
+            "Return ONLY valid JSON: {\"tables\": [str], \"rules\": [str], \"mode\": \"sql\"|\"kg\"|\"unanswerable\", \"reason\": str|null}. "
+            "Use 'kg' ONLY for multi-hop turnaround/root-cause questions needing ops_notes; "
+            "use 'sql' for counts, averages, percentages, rankings, filtering, joins whenever relevant tables/columns exist "
+            "(NOTE: in scan/livestock tables like 'iotdatatagscan' or 'AnimalDetails', 'epc' and 'rfid' ARE valid animal/tag identifiers for counting scanned animals); "
+            "use 'unanswerable' ONLY if the requested concept truly does not exist in ANY table."
+        )
+        step1_usr = (
+            f"Question: {question}\n"
+            f"Entities detected: {entities}\n"
+            f"Tables: {json.dumps(catalog_tables)[:12000]}\n"
+            f"Rules: {json.dumps(catalog_rules)[:4000]}"
+        )
+        try:
+            sel_json, sel_usage = _call_llm_with_usage(step1_sys, step1_usr, model=target_model, num_predict=220)
+            selected_tables = [t for t in sel_json.get("tables", []) if t in all_tables_by_id]
+            selected_rules = [r for r in sel_json.get("rules", []) if r in all_rules_by_id]
+            if sel_json.get("mode") in ("sql", "kg", "unanswerable"):
+                prelim_mode = sel_json["mode"]
+            if prelim_mode == "unanswerable":
+                unanswerable_reason = str(sel_json.get("reason") or "").strip() or None
+        except Exception:
+            pass
 
     if not selected_tables:
         selected_tables = [item["id"] for item in vec_ontology if item["kind"] == "table"][:3]
+    if prelim_mode == "unanswerable" and selected_tables and len(all_tables_by_id) <= 3:
+        prelim_mode = "sql"
+        unanswerable_reason = None
     if not selected_rules and all_rules_by_id:
         selected_rules = [item["id"] for item in vec_ontology if item["kind"] == "rule"][:3]
 
@@ -2357,9 +2622,9 @@ def ask(
         except Exception:
             pass
 
-    # ---- STEP 3: Attach 3 Sample Rows for ONLY Selected Columns + Generate SQL/KG ----
+    # ---- STEP 3: Attach Smart Sample Rows + _column_profile for ONLY Selected Columns + Generate SQL/KG ----
     sample_context = _get_table_columns_and_samples(
-        selected_tables, selected_cols_map, dfs=dfs, db_path=db_path
+        selected_tables, selected_cols_map, dfs=dfs, db_path=db_path, column_semantics=col_sem_by_table
     )
     selected_rules_text = "\n".join(all_rules_by_id[r][3] for r in selected_rules) if selected_rules else "None"
     notes_text = "\n".join(item["content"] for item in notes_slice) if notes_slice else "None"
@@ -2382,6 +2647,11 @@ def ask(
         "(e.g., `LOWER(name) LIKE '%schwarz homestead%'` instead of `name = 'Schwarz Homestead Organization'`).\n"
         "Use '_column_profile' for each table (date min/max bounds for relative time queries like 'last week'/'latest', "
         "exact 'top_values' casing/codes for text filters, and numeric min/max). "
+        "DATA HYGIENE RULES: "
+        "(1) Map user concepts to exact original SQLite column names using each column's 'full_form' and 'meaning' in '_column_profile'. "
+        "(2) For any column with `requires_trim_upper: true`, ALWAYS normalize with `UPPER(TRIM(col))` in GROUP BY, WHERE, and COUNT(DISTINCT ...) so mixed case/whitespace variants merge accurately. "
+        "(3) Exclude ALL values in `sentinels_detected` (plus NULL and `TRIM(col) = ''`) when filtering or counting real non-null values. "
+        "(4) Never use a column with `is_dead_column: true` (`real_non_null_count == 0`) as a primary answer column. "
         "If today's date (`date('now')`) is outside `[min, max]`, anchor relative windows to the dataset's latest date "
         "`date((SELECT MAX(col) FROM tbl), '-6 days')` (never hardcode unrelated months or return NULL from `date('now')`).\n"
         "Strictly obey ALL Ontology & KPI Rules (especially cancelled = 0, FAA > 15 / <= 15, and 100.0 * ... for percentages)."

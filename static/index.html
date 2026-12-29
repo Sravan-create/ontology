@@ -757,10 +757,10 @@
       position: absolute;
       left: 12px;
       bottom: 12px;
-      max-width: 340px;
-      max-height: 220px;
+      max-width: 390px;
+      max-height: 290px;
       overflow-y: auto;
-      background: rgba(255, 255, 255, 0.96);
+      background: rgba(255, 255, 255, 0.97);
       backdrop-filter: blur(8px);
       border: 1px solid var(--border-hi);
       box-shadow: var(--shadow-md);
@@ -768,6 +768,29 @@
       padding: 10px 12px;
       font-size: 12px;
       z-index: 10;
+    }
+    .insp-summary {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-bottom: 8px;
+      font-size: 11.5px;
+      color: var(--text-2);
+    }
+    .insp-field {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 8px;
+    }
+    .insp-field-label {
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.4px;
+      color: var(--muted);
+      display: block;
+      margin-bottom: 2px;
     }
     .inspector h3 {
       margin: 0 0 6px 0;
@@ -1122,6 +1145,7 @@
               <span id="inspTitle">Node</span>
               <button id="closeInspBtn" class="btn btn-xs" type="button">x</button>
             </h3>
+            <div id="inspSummary" class="insp-summary"></div>
             <pre id="inspBody"></pre>
           </div>
         </div>
@@ -1386,7 +1410,14 @@
       );
 
       if (typeof SpriteText !== "undefined" && shouldRenderLabel) {
-        const label = new SpriteText(String(node.label || node.id));
+        const baseLbl = String(node.label || node.id);
+        let displayLbl = (node.full_form && node.full_form !== baseLbl)
+          ? `${baseLbl} (${node.full_form})`
+          : baseLbl;
+        if (displayLbl.length > 44) {
+          displayLbl = displayLbl.slice(0, 41) + "...";
+        }
+        const label = new SpriteText(displayLbl);
         label.visible = true;
         label.color = "#0f172a";
         label.fontWeight = (isFocus || isHighlighted) ? "700" : "500";
@@ -1410,6 +1441,29 @@
       return group;
     }
 
+    function formatNodeTooltip(n) {
+      const base = String(n.label || n.id);
+      let tip = `${base} [${n.type}]`;
+      if (n.full_form && n.full_form !== base) {
+        tip += ` — ${n.full_form}`;
+      }
+      if (n.meaning) {
+        tip += `\n${n.meaning}`;
+      }
+      if (Array.isArray(n.columns_full_forms) && n.columns_full_forms.length > 0) {
+        tip += `\nColumns: ${n.columns_full_forms.slice(0, 6).join(", ")}`;
+      } else if (n.columns_full_forms && typeof n.columns_full_forms === "object") {
+        const cols = Object.entries(n.columns_full_forms)
+          .slice(0, 6)
+          .map(([c, ff]) => (ff && ff !== c ? `${c} -> ${ff}` : c));
+        if (cols.length > 0) tip += `\nColumns: ${cols.join(", ")}`;
+      }
+      if (Array.isArray(n.kg_nodes) && n.kg_nodes.length > 0) {
+        tip += `\nKG Nodes: ${n.kg_nodes.slice(0, 6).join(", ")}`;
+      }
+      return tip;
+    }
+
     function init3DGraph() {
       const container = el("graph3d");
       const stage = container.parentElement;
@@ -1427,7 +1481,7 @@
         }
         graphInstance
           .backgroundColor("#f8fafc")
-          .nodeLabel((n) => `${n.label || n.id} [${n.type}]`)
+          .nodeLabel((n) => formatNodeTooltip(n))
           .nodeThreeObjectExtend(false)
           .nodeThreeObject((n) => buildNodeObject(n))
           .linkLabel((l) => l.rel || "")
@@ -1710,10 +1764,58 @@
     }
 
     function showInspector(node) {
-      el("inspTitle").textContent = `${node.label || node.id} (${node.type})`;
+      const baseTitle = node.label || node.id;
+      const ffSuffix = (node.full_form && node.full_form !== baseTitle) ? ` — ${node.full_form}` : "";
+      el("inspTitle").textContent = `${baseTitle}${ffSuffix} (${node.type})`;
+
+      const sumEl = el("inspSummary");
+      sumEl.replaceChildren();
+
+      const addField = (labelText, valueText) => {
+        if (!valueText) return;
+        const box = document.createElement("div");
+        box.className = "insp-field";
+        const lbl = document.createElement("span");
+        lbl.className = "insp-field-label";
+        lbl.textContent = labelText;
+        box.appendChild(lbl);
+        const val = document.createElement("div");
+        val.style.whiteSpace = "pre-wrap";
+        val.textContent = valueText;
+        box.appendChild(val);
+        sumEl.appendChild(box);
+      };
+
+      if (node.full_form && node.full_form !== baseTitle) {
+        addField("Full Form", String(node.full_form));
+      }
+      if (node.meaning) {
+        addField("Meaning / Context", String(node.meaning));
+      }
+      if (node.column_semantics && typeof node.column_semantics === "object") {
+        const entries = Object.entries(node.column_semantics).map(([col, info]) => {
+          const ff = info && info.full_form ? info.full_form : col;
+          const m = info && info.meaning ? ` — ${info.meaning}` : "";
+          return `${col} -> ${ff}${m}`;
+        });
+        if (entries.length > 0) {
+          addField(`Columns & Full Forms (${entries.length})`, entries.join("\n"));
+        }
+      } else if (Array.isArray(node.columns_full_forms) && node.columns_full_forms.length > 0) {
+        addField(`Full-Form Columns (${node.columns_full_forms.length})`, node.columns_full_forms.join(", "));
+      } else if (node.columns_full_forms && typeof node.columns_full_forms === "object") {
+        const entries = Object.entries(node.columns_full_forms).map(([c, ff]) => (ff && ff !== c ? `${c} -> ${ff}` : c));
+        if (entries.length > 0) {
+          addField(`Full-Form Columns (${entries.length})`, entries.join("\n"));
+        }
+      }
+      if (Array.isArray(node.kg_nodes) && node.kg_nodes.length > 0) {
+        addField(`Associated KG Nodes (${node.kg_nodes.length})`, node.kg_nodes.join(", "));
+      }
+
       const clean = {};
       for (const [k, v] of Object.entries(node)) {
-        if (!["x", "y", "z", "vx", "vy", "vz", "index", "__threeObj"].includes(k)) {
+        if (!["x", "y", "z", "vx", "vy", "vz", "index", "__threeObj", "__renderIdx"].includes(k)) {
           clean[k] = v;
         }
       }
@@ -2419,7 +2521,7 @@
       }
       const q = term.toLowerCase();
       const nodes = graphInstance.graphData().nodes;
-      const searchFields = ["id", "label", "flight_no", "name", "city", "model", "text"];
+      const searchFields = ["id", "label", "full_form", "meaning", "flight_no", "name", "city", "model", "text"];
 
       const match = nodes.find((n) => {
         if (n.id && n.id.toLowerCase() === q) return true;
