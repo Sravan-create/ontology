@@ -866,7 +866,7 @@ def _load_storage_backend(dfs: dict, db_path: str, postgres_ddl: str) -> str:
     cur.execute("SELECT name FROM sqlite_master WHERE type='table'")
     existing_tbls = [r[0] for r in cur.fetchall()]
     for old_t in existing_tbls:
-        if old_t not in dfs and old_t not in ("chat_sessions", "chat_messages"):
+        if old_t not in dfs and old_t not in ("chat_sessions", "chat_messages") and not old_t.startswith("sqlite_"):
             cur.execute(f'DROP TABLE IF EXISTS "{old_t}"')
     conn.commit()
     for sheet, df in dfs.items():
