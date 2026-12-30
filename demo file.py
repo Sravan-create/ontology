@@ -1181,8 +1181,12 @@ def _subagent_ontology_builder(
                     "trap": str(sq.get("trap") or "Domain KPI"),
                 })
         summary_text = str(resp.get("summary") or "")
-    except Exception:
-        pass
+    except Exception as _ont_exc:
+        err_msg = str(_ont_exc)[:240]
+        print(f"[Ontology Builder ERROR] model={ingest_model}: {err_msg}")
+        usage["error"] = err_msg
+        if not summary_text:
+            summary_text = f"Fallback (deterministic) — LLM error ({ingest_model}): {err_msg}"
 
     records = []
     custom_ontology_cards = []
@@ -1560,8 +1564,10 @@ def _subagent_kg_builder(
                     "entity_type": str(h.get("entity_type") or h["col"]),
                     "rel": str(h.get("rel") or f"HAS_{str(h['col']).upper()}"),
                 })
-    except Exception:
-        pass
+    except Exception as _kg_exc:
+        err_msg = str(_kg_exc)[:240]
+        print(f"[KG Builder ERROR] model={ingest_model}: {err_msg}")
+        usage["error"] = err_msg
 
     if is_core_flight:
         G = build_kg(dfs)
