@@ -2011,8 +2011,9 @@
     }
 
     function switchTab(view) {
-      if (el("uploadModal") && el("uploadModal").open) {
-        el("uploadModal").close();
+      for (const mId of ["uploadModal", "descModal", "mcpDbModal"]) {
+        const dlg = el(mId);
+        if (dlg && dlg.open) dlg.close();
       }
       activeView = view;
       hiddenTypes.clear();
@@ -2171,6 +2172,7 @@
 
     function renderDemoChips(items) {
       const chips = el("demoChips");
+      chips.style.display = "flex";
       chips.replaceChildren();
       for (const item of items || []) {
         const btn = document.createElement("button");
@@ -2189,8 +2191,10 @@
 
     function applyState(state) {
       const prevFileName = activeFileName;
+      const prevTablesKey = Object.keys(currentTablesMap || {}).join(",");
+      const nextTablesKey = Object.keys(state.tables || {}).join(",");
       activeFileName = state.file_name || "";
-      if (prevFileName && prevFileName !== activeFileName) {
+      if ((prevFileName && prevFileName !== activeFileName) || (prevTablesKey && prevTablesKey !== nextTablesKey)) {
         activeTableName = null;
       }
       el("statFile").textContent = state.file_name;
@@ -3069,6 +3073,20 @@
         c2.appendChild(p2);
         grid.appendChild(c2);
       }
+
+      if (report.description_agent_stats) {
+        const c3 = document.createElement("div");
+        c3.className = "agent-card";
+        const h3 = document.createElement("h4");
+        const ds = report.description_agent_stats;
+        const dModel = ds.model || (report.token_usage && report.token_usage.description_agents && report.token_usage.description_agents.model) || "LLM";
+        h3.textContent = `Sub-Agent C: 3 Parallel Description Shards (${dModel})`;
+        const p3 = document.createElement("p");
+        p3.textContent = `Duration: ${ds.duration_ms ?? "-"} ms · Shards: ${ds.shards ?? 3} · Columns: ${ds.columns_described ?? ds.columns_count ?? "-"}\n${ds.summary || "Parallel column-description generation complete."}`;
+        c3.appendChild(h3);
+        c3.appendChild(p3);
+        grid.appendChild(c3);
+      }
       area.appendChild(grid);
 
       // PostgreSQL DDL Preview
@@ -3109,6 +3127,7 @@
           ["schema_profiler", "Schema Profiler"],
           ["ontology_builder", "Ontology Builder"],
           ["kg_builder", "KG Builder"],
+          ["description_agents", "Description Agents (3 Shards)"],
           ["total", "Total"],
         ];
         const tRows = [];

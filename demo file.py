@@ -1071,6 +1071,159 @@ def _score_column_confidence(
     return parsed_conf, reason, conf_source
 
 
+def _synthesize_fallback_col_desc(col_s: str, ff: str, tname: str, prof: dict) -> str:
+    """Build a clean, non-repetitive human-readable description when LLM output is unavailable."""
+    dtype = prof.get("type", "text")
+    real_cnt = int(prof.get("real_non_null_count", 0))
+    is_dead = bool(prof.get("is_dead_column", False))
+    top_vals = [str(v) for v in (prof.get("top_values") or [])[:3] if str(v).strip()]
+    readable = ff if ff.lower() != col_s.lower() else col_s.replace("_", " ").strip()
+    if is_dead:
+        return f"{readable} attribute in {tname} ({dtype}; currently empty with 0 non-null values in this dataset)."
+    if top_vals:
+        return f"{readable} ({dtype}) for {tname} records ({real_cnt} non-null; e.g., {', '.join(top_vals)})."
+    return f"{readable} ({dtype}) field on {tname} ({real_cnt} non-null values)."
+
+
+def _subagent_column_descriptions_parallel(
+    dfs: dict,
+    ingest_model: str,
+) -> tuple[dict, dict, list[dict]]:
+    """Stage 2 Column-Description Swarm: 3 parallel sub-agents sharding all columns equally."""
+    is_core_flight = set(CORE_FLIGHT_SHEETS).issubset(dfs.keys())
+    if is_core_flight:
+        return {}, {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "model": ingest_model}, []
+
+    all_col_items = []
+    for tname, df in dfs.items():
+        prof_map = _compute_column_profile(df, list(df.columns))
+        smart_rows = _extract_smart_sample_rows(df, max_rows=3)
+        for col in df.columns:
+            col_s = str(col)
+            p = prof_map.get(col_s, {})
+            samples = []
+            for row in smart_rows:
+                val = row.get(col_s)
+                if val is not None and str(val).strip() != "":
+                    s_val = str(val).strip()
+                    if len(s_val) > 50:
+                        s_val = s_val[:50] + "..."
+                    if s_val not in samples:
+                        samples.append(s_val)
+                if len(samples) >= 3:
+                    break
+            all_col_items.append({
+                "table": tname,
+                "column": col_s,
+                "dtype": p.get("type", "text"),
+                "real_non_null_count": int(p.get("real_non_null_count", 0)),
+                "is_dead_column": bool(p.get("is_dead_column", False)),
+                "top_values": (p.get("top_values") or [])[:4],
+                "sample_values": samples,
+            })
+
+    if not all_col_items:
+        return {}, {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "model": ingest_model}, []
+
+    # Divide all columns equally into 3 contiguous shards
+    n_items = len(all_col_items)
+    shards = [
+        all_col_items[(i * n_items) // 3 : ((i + 1) * n_items) // 3]
+        for i in range(3)
+    ]
+    shards = [s for s in shards if s]
+
+    sys_p = (
+        "You are a Column Semantics Specialist. Given a batch of database columns with their table name, dtype, "
+        "non-null count, dead-column flag, top values, and sample values, return ONLY valid JSON:\n"
+        '{"columns": [{"table": str, "column": str, "full_form": str, "is_short_form": bool, '
+        '"description": str, "synonyms": [str], "confidence": int, "confidence_reason": str}]}\n'
+        "RULES:\n"
+        "1. Write a genuine, clear, non-repetitive business/technical description explaining what each column actually represents in the domain "
+        "(e.g., for rfid_blf in iotdata_heartbeat: 'Bluetooth Low Energy / RFID tag identifier reported by the herd tracking beacon').\n"
+        "2. STRICTLY FORBIDDEN: NEVER write 'Column <name> in <table>' or merely echo the column name as the description!\n"
+        "3. For dead/empty columns (is_dead_column=true), explain what the column name represents in the schema and note that it has zero non-null values in this dataset.\n"
+        "4. Confidence (0-100): 90-100=unambiguous name+values, 80-89=probable, 0-79=opaque/ambiguous abbreviation."
+    )
+
+    def _run_shard(shard_idx: int, shard_items: list[dict]) -> tuple[dict, dict, dict]:
+        t0 = time.perf_counter()
+        shard_cs: dict[str, dict] = {}
+        shard_usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "model": ingest_model}
+        described = 0
+        batches = 0
+        for start in range(0, len(shard_items), 20):
+            batch = shard_items[start:start + 20]
+            batches += 1
+            usr_p = json.dumps({"columns": batch}, default=str)
+            try:
+                resp, b_u = _call_agent_llm_with_usage(sys_p, usr_p, model=ingest_model, num_predict=1600)
+                shard_usage = {**_sum_usage(shard_usage, b_u), "model": ingest_model}
+                cols_out = resp.get("columns")
+                if isinstance(cols_out, list):
+                    for entry in cols_out:
+                        if not isinstance(entry, dict):
+                            continue
+                        t_k = str(entry.get("table") or "").strip()
+                        c_k = str(entry.get("column") or "").strip()
+                        if t_k and c_k:
+                            desc_val = str(entry.get("description") or entry.get("meaning") or "").strip()
+                            if desc_val.lower().startswith(f"column {c_k.lower()} in "):
+                                desc_val = ""
+                            if desc_val:
+                                described += 1
+                            shard_cs.setdefault(t_k, {})[c_k] = {
+                                "full_form": str(entry.get("full_form") or c_k).strip(),
+                                "is_short_form": bool(entry.get("is_short_form", False)),
+                                "meaning": desc_val,
+                                "description": desc_val,
+                                "synonyms": entry.get("synonyms") if isinstance(entry.get("synonyms"), list) else [],
+                                "confidence": entry.get("confidence"),
+                                "confidence_reason": str(entry.get("confidence_reason") or "").strip(),
+                            }
+                elif isinstance(resp.get("column_semantics"), dict):
+                    for t_k, cmap in resp["column_semantics"].items():
+                        if isinstance(cmap, dict):
+                            for c_k, entry in cmap.items():
+                                if isinstance(entry, dict):
+                                    desc_val = str(entry.get("description") or entry.get("meaning") or "").strip()
+                                    if desc_val:
+                                        described += 1
+                                    shard_cs.setdefault(str(t_k), {})[str(c_k)] = {
+                                        **entry,
+                                        "meaning": desc_val,
+                                        "description": desc_val,
+                                    }
+            except Exception as _exc:
+                print(f"[Desc Sub-Agent {shard_idx + 1} batch {batches} WARN] {str(_exc)[:140]}")
+        stat = {
+            "agent": f"Description Sub-Agent {shard_idx + 1}",
+            "shard": shard_idx + 1,
+            "columns_assigned": len(shard_items),
+            "columns_described": described,
+            "batches": batches,
+            "duration_ms": int((time.perf_counter() - t0) * 1000),
+            "tokens": shard_usage,
+        }
+        return shard_cs, shard_usage, stat
+
+    merged_cs: dict[str, dict] = {}
+    shard_usages = []
+    stats = []
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futs = [pool.submit(_run_shard, idx, sh) for idx, sh in enumerate(shards)]
+        for fut in futs:
+            sc, su, st = fut.result()
+            for t_k, cmap in sc.items():
+                merged_cs.setdefault(t_k, {}).update(cmap)
+            shard_usages.append(su)
+            stats.append(st)
+
+    stats.sort(key=lambda x: x["shard"])
+    total_desc_usage = {**_sum_usage(*shard_usages), "model": ingest_model}
+    return merged_cs, total_desc_usage, stats
+
+
 def _subagent_ontology_builder(
     dfs: dict,
     schema_summary: list[dict],
@@ -1079,31 +1232,50 @@ def _subagent_ontology_builder(
     preview_payload: list[dict],
     overlaps: list[dict],
     ingest_model: str,
+    llm_col_semantics: dict = None,
 ) -> tuple[list[tuple], list[dict], dict, dict]:
-    """Stage 2 Sub-Agent A: Ontology, Concept, Rule & Suggested Questions Builder."""
+    """Stage 2 Sub-Agent A: Ontology, Concept, Rule & Suggested Questions Builder (decoupled from column descriptions)."""
     t0 = time.perf_counter()
     is_core_flight = set(CORE_FLIGHT_SHEETS).issubset(dfs.keys())
-    compact_ctx = _compact_agent_context(dfs)
+
+    # Build lightweight schema context (active non-dead columns + 1-2 sample rows) without 239-col bloat
+    compact_tables = []
+    det_profiles_by_table = {}
+    for tname, df in dfs.items():
+        prof = _compute_column_profile(df, list(df.columns))
+        det_profiles_by_table[tname] = prof
+        active_cols = [str(c) for c in df.columns if not prof.get(str(c), {}).get("is_dead_column", False)]
+        dead_cols = [str(c) for c in df.columns if prof.get(str(c), {}).get("is_dead_column", False)]
+        sample_rows = _extract_smart_sample_rows(df[active_cols[:15]] if active_cols else df.iloc[:, :10], max_rows=2)
+        trimmed_rows = [
+            {str(k): (str(v)[:50] if isinstance(v, str) and len(v) > 50 else v) for k, v in row.items()}
+            for row in sample_rows
+        ]
+        compact_tables.append({
+            "table": tname,
+            "rows": int(len(df)),
+            "active_columns": active_cols[:25],
+            "dead_columns_count": len(dead_cols),
+            "sample_rows": trimmed_rows,
+        })
 
     system_prompt = (
-        "You are Sub-Agent A (Ontology Builder). Given table schemas, deterministic per-column stats, and smart-sampled rows, "
+        "You are Sub-Agent A (Ontology Builder). Given table schemas, active non-dead columns, and sample rows, "
         "return ONLY valid JSON with keys:\n"
         "- 'tables': list of {'id': table_name, 'label': table_name, 'synonyms': [str], 'description': str, 'what_it_does': str, 'context': str}\n"
-        "- 'column_semantics': {table_name: {orig_col: {'full_form': str, 'is_short_form': bool, 'meaning': str, 'synonyms': [str], 'confidence': int (0-100), 'confidence_reason': str}}} "
-        "(RUBRIC: 90-100=unambiguous name+values e.g. NOS/CASE/MTR/KG -> Unit of Measure; 80-89=probable with minor abbreviation; <80 (0-79)=opaque/indexed/ambiguous names like weight_1, EOPS, ETCS, col_1 where you MUST provide your best-guess full_form + meaning and set confidence < 80)\n"
         "- 'concepts': 3-5 logical domain concepts {'id': 'concept_...', 'label': str, 'targets': [table_name], 'description': str, 'what_it_does': str, 'context': str}\n"
         "- 'rules': 3-5 KPI/domain rules {'id': 'rule_...', 'label': str, 'targets': [table_name], 'content': str, 'what_it_does': str, 'context': str}\n"
-        "- 'suggested_questions': 5 specific, answerable questions grounded in the actual column meanings & sample rows: "
+        "- 'suggested_questions': exactly 5 specific, answerable questions grounded ONLY in active_columns (NEVER ask about dead/empty columns): "
         "[{'q_id': 'Q1', 'question': str, 'trap': str}, ...]\n"
         "- 'summary': 1-sentence summary of the ontology."
     )
     user_prompt = (
-        f"Tables:\n{json.dumps(compact_ctx, default=str)[:14000]}\n\n"
+        f"Tables:\n{json.dumps(compact_tables, default=str)[:11000]}\n\n"
         f"Overlapping Columns:\n{json.dumps(overlaps)[:800]}"
     )
 
     llm_tables = {}
-    llm_col_semantics = {}
+    llm_col_semantics = dict(llm_col_semantics or {})
     llm_concepts = []
     llm_rules = []
     suggested_questions = []
@@ -1111,44 +1283,10 @@ def _subagent_ontology_builder(
     usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "model": "deterministic"}
 
     try:
-        resp, usage = _call_agent_llm_with_usage(system_prompt, user_prompt, model=ingest_model, num_predict=2800)
+        resp, usage = _call_agent_llm_with_usage(system_prompt, user_prompt, model=ingest_model, num_predict=1400)
         for t in resp.get("tables", []):
             if isinstance(t, dict) and t.get("id"):
                 llm_tables[str(t["id"])] = t
-        raw_cs = resp.get("column_semantics", {})
-        if isinstance(raw_cs, dict):
-            for tname, cmap in raw_cs.items():
-                if isinstance(cmap, dict):
-                    llm_col_semantics[str(tname)] = cmap
-        # Batch any remaining tables/columns not covered by the first call (prevents truncation on wide workbooks)
-        for tname, df in dfs.items():
-            covered = set(llm_col_semantics.get(tname, {}).keys())
-            missing_cols = [str(c) for c in df.columns if str(c) not in covered]
-            for start_i in range(0, len(missing_cols), 25):
-                chunk = missing_cols[start_i:start_i + 25]
-                if not chunk:
-                    continue
-                sub_df = df[chunk]
-                sub_prof = _compute_column_profile(sub_df, chunk)
-                sub_rows = _extract_smart_sample_rows(sub_df, max_rows=3)
-                b_usr = json.dumps({
-                    "table": tname,
-                    "columns": chunk,
-                    "column_stats": {c: {"top_values": sub_prof[c]["top_values"][:4], "is_dead": sub_prof[c]["is_dead_column"]} for c in chunk},
-                    "sample_rows": sub_rows,
-                }, default=str)
-                b_sys = (
-                    "Infer column_semantics for these columns. Return ONLY valid JSON: "
-                    '{"column_semantics": {"' + tname + '": {"col": {"full_form": str, "is_short_form": bool, "meaning": str, "synonyms": [str], "confidence": int, "confidence_reason": str}}}}.'
-                )
-                try:
-                    b_resp, b_u = _call_agent_llm_with_usage(b_sys, b_usr, model=ingest_model, num_predict=1400)
-                    usage = {**_sum_usage(usage, b_u), "model": usage.get("model", ingest_model)}
-                    b_cs = b_resp.get("column_semantics", {}).get(tname, {})
-                    if isinstance(b_cs, dict):
-                        llm_col_semantics.setdefault(tname, {}).update(b_cs)
-                except Exception:
-                    break
         for c in resp.get("concepts", []):
             if isinstance(c, dict) and c.get("id") and c.get("label"):
                 llm_concepts.append({
@@ -1215,7 +1353,11 @@ def _subagent_ontology_builder(
             lc = raw_t_cs.get(col_s, {}) if isinstance(raw_t_cs.get(col_s), dict) else {}
             ff = str(lc.get("full_form") or col_s).strip()
             is_sf = bool(lc.get("is_short_form", ff.lower() != col_s.lower()))
-            meaning = str(lc.get("meaning") or f"Column {col_s} in {sheet}").strip()
+            raw_meaning = str(lc.get("description") or lc.get("meaning") or "").strip()
+            if not raw_meaning or raw_meaning.lower().startswith(f"column {col_s.lower()} in "):
+                meaning = _synthesize_fallback_col_desc(col_s, ff, sheet, p)
+            else:
+                meaning = raw_meaning
             syns_c = lc.get("synonyms") if isinstance(lc.get("synonyms"), list) else []
             if is_core_flight and sheet in known_cards:
                 conf, conf_reason, conf_src = 100, "Certified core ontology column.", "llm"
@@ -1330,6 +1472,27 @@ def _subagent_ontology_builder(
                 str(row["ref_id"]),
                 f"[{row['note_id']} | {row['ref_type']}={row['ref_id']}] {row['note_text']}",
             ))
+
+    # Always guarantee 5 suggested questions grounded in non-dead columns
+    if len(suggested_questions) < 5:
+        tcols_for_fb = {t: [str(c) for c in df.columns] for t, df in dfs.items()}
+        csem_for_fb = {
+            c["id"]: c.get("column_semantics", {})
+            for c in custom_ontology_cards
+            if c.get("kind") == "table" and c.get("column_semantics")
+        }
+        fb_qs = _deterministic_followup_questions("overview of dataset", tcols_for_fb, csem_for_fb)
+        seen_q = {x["question"].lower() for x in suggested_questions}
+        for fb in fb_qs:
+            if len(suggested_questions) >= 5:
+                break
+            if fb["question"].lower() not in seen_q:
+                seen_q.add(fb["question"].lower())
+                suggested_questions.append({
+                    "q_id": f"Q{len(suggested_questions) + 1}",
+                    "question": fb["question"],
+                    "trap": fb.get("trap", "Schema Follow-up"),
+                })
 
     duration_ms = int((time.perf_counter() - t0) * 1000)
     if not summary_text:
@@ -1527,7 +1690,7 @@ def _subagent_kg_builder(
         "[{'table': str, 'col': str, 'entity_type': str, 'rel': str}]"
     )
     user_prompt = (
-        f"Tables:\n{json.dumps(compact_ctx, default=str)}\n\n"
+        f"Tables:\n{json.dumps(compact_ctx, default=str)[:11000]}\n\n"
         f"Overlapping Columns:\n{json.dumps(overlaps)[:800]}"
     )
 
@@ -1616,15 +1779,17 @@ def load_workbook_with_agents(excel_path: str = DEFAULT_EXCEL_PATH, db_path: str
     )
     storage_backend = _load_storage_backend(dfs, db_path, postgres_ddl)
 
-    # Stage 2: 2 Parallel Sub-Agents (Ontology Builder + KG Builder)
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        fut_ont = pool.submit(
-            _subagent_ontology_builder,
-            dfs, schema_summary, table_meta, postgres_ddl, preview_payload, overlaps, ingest_model,
-        )
+    # Stage 2: Parallel Sub-Agents (3-Shard Column Descriptions + Ontology Builder + KG Builder)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        fut_desc = pool.submit(_subagent_column_descriptions_parallel, dfs, ingest_model)
         fut_kg = pool.submit(
             _subagent_kg_builder,
             dfs, schema_summary, preview_payload, overlaps, ingest_model,
+        )
+        llm_col_semantics, desc_usage, desc_agent_stats = fut_desc.result()
+        fut_ont = pool.submit(
+            _subagent_ontology_builder,
+            dfs, schema_summary, table_meta, postgres_ddl, preview_payload, overlaps, ingest_model, llm_col_semantics,
         )
         (records, custom_ontology, ont_report, ont_usage) = fut_ont.result()
         (G, kg_report, kg_usage, kg_spec) = fut_kg.result()
@@ -1666,10 +1831,11 @@ def load_workbook_with_agents(excel_path: str = DEFAULT_EXCEL_PATH, db_path: str
     # Stage 3: Re-embed all ontology cards & notes
     vectors = embed_texts([r[3] for r in records], allow_openai=ingest_model.startswith("openai:"))
 
-    total_usage = _sum_usage(profiler_usage, ont_usage, kg_usage)
+    total_usage = _sum_usage(profiler_usage, ont_usage, desc_usage, kg_usage)
     token_usage = {
         "schema_profiler": profiler_usage,
         "ontology_builder": ont_usage,
+        "description_agents": desc_usage,
         "kg_builder": kg_usage,
         "total": total_usage,
     }
@@ -1680,6 +1846,7 @@ def load_workbook_with_agents(excel_path: str = DEFAULT_EXCEL_PATH, db_path: str
         "schema_summary": schema_summary,
         "subagent_ontology": ont_report,
         "subagent_kg": kg_report,
+        "description_agent_stats": desc_agent_stats,
         "suggested_questions": ont_report.get("suggested_questions", []),
         "storage_backend": storage_backend,
         "token_usage": token_usage,
