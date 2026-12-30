@@ -140,6 +140,18 @@ class ModelRequest(BaseModel):
 class UpdateRequest(BaseModel):
     excel_path: Optional[str] = None
     model_choice: Optional[str] = None
+    async_mode: Optional[bool] = False
+
+
+UPDATE_JOB_LOCK = threading.Lock()
+UPDATE_JOB: dict = {
+    "status": "idle",
+    "job_id": None,
+    "stage": "",
+    "started_at": None,
+    "result": None,
+    "error": None,
+}
 
 
 def _state_payload():
@@ -515,6 +527,12 @@ async def upload_excel(
     }
 
 
+@app.get("/api/update/status")
+def get_update_status():
+    with UPDATE_JOB_LOCK:
+        return dict(UPDATE_JOB)
+
+
 @app.post("/api/update")
 def update_ontology_and_kg(req: Optional[UpdateRequest] = None):
     if req and req.excel_path:
@@ -532,21 +550,57 @@ def update_ontology_and_kg(req: Optional[UpdateRequest] = None):
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
-    try:
+    def _run_update_sync():
         ingestion_report = _refresh_state(target_paths, use_agents=True, model_choice=resolved_mc)
+        with STATE_LOCK:
+            STATE["pending_upload_paths"] = []
+            STATE["pending_model_choice"] = None
+            return {
+                "status": "updated",
+                "state": _state_payload(),
+                "ontology": engine.export_ontology_graph(
+                    STATE["dfs"], custom_ontology=STATE.get("custom_ontology"), G=STATE.get("G")
+                ),
+                "kg": engine.export_kg_graph(STATE["G"]),
+                "ingestion_report": ingestion_report,
+            }
+
+    if req and req.async_mode:
+        with UPDATE_JOB_LOCK:
+            if UPDATE_JOB.get("status") == "running":
+                return {"status": "running", "job_id": UPDATE_JOB.get("job_id")}
+            job_id = str(int(time.time() * 1000))
+            UPDATE_JOB.update({
+                "status": "running",
+                "job_id": job_id,
+                "stage": "Running Schema Profiler, Ontology Builder, KG Builder & 3 Parallel Description Sub-Agents...",
+                "started_at": time.time(),
+                "result": None,
+                "error": None,
+            })
+
+        def _bg_worker():
+            try:
+                payload = _run_update_sync()
+                with UPDATE_JOB_LOCK:
+                    UPDATE_JOB["status"] = "done"
+                    UPDATE_JOB["stage"] = "Completed"
+                    UPDATE_JOB["result"] = payload
+            except Exception as exc:
+                with UPDATE_JOB_LOCK:
+                    UPDATE_JOB["status"] = "error"
+                    UPDATE_JOB["stage"] = "Failed"
+                    UPDATE_JOB["error"] = str(exc)
+
+        threading.Thread(target=_bg_worker, daemon=True).start()
+        return {"status": "accepted", "job_id": job_id}
+
+    try:
+        return _run_update_sync()
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
-    STATE["pending_upload_paths"] = []
-    STATE["pending_model_choice"] = None
-    return {
-        "status": "updated",
-        "state": _state_payload(),
-        "ontology": engine.export_ontology_graph(STATE["dfs"], custom_ontology=STATE.get("custom_ontology"), G=STATE.get("G")),
-        "kg": engine.export_kg_graph(STATE["G"]),
-        "ingestion_report": ingestion_report,
-    }
 
 
 class McpDbChatRequest(BaseModel):

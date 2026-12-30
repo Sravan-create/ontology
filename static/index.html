@@ -3542,10 +3542,32 @@
         const res = await fetch("/api/update", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ model_choice: buildModel }),
+          body: JSON.stringify({ model_choice: buildModel, async_mode: true }),
         });
-        const data = await readJsonSafe(res);
+        let data = await readJsonSafe(res);
         if (!res.ok) throw new Error(data.detail || "Update failed");
+        if (data.status === "accepted" || data.status === "running") {
+          const startedAt = Date.now();
+          while (true) {
+            await new Promise((r) => setTimeout(r, 2000));
+            const stRes = await fetch("/api/update/status");
+            const stData = await readJsonSafe(stRes);
+            if (!stRes.ok) throw new Error(stData.detail || "Status check failed");
+            const secs = Math.floor((Date.now() - startedAt) / 1000);
+            if (stData.status === "running") {
+              el("uploadStatus").textContent = `${stData.stage || "Building Ontology, KG & 3 Description Sub-Agents..."} (${secs}s elapsed)`;
+              continue;
+            }
+            if (stData.status === "error") {
+              throw new Error(stData.error || "Update failed");
+            }
+            if (stData.status === "done" && stData.result) {
+              data = stData.result;
+              break;
+            }
+            throw new Error("Update job ended without result");
+          }
+        }
         focusNodeIds.clear();
         highlightedSet.clear();
         el("resetHighlightBtn").style.display = "none";
