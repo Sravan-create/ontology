@@ -659,7 +659,187 @@ def _execute_sql_for_integration(saved: dict[str, Any], question: str, history: 
         c.close()
 
 
-def build_ontology_from_connected_db(integration_id: str, table_names: Optional[list[str]] = None) -> dict[str, Any]:
+def _row_values(row: Any) -> list[Any]:
+    return list(row.values()) if isinstance(row, dict) else list(row)
+
+
+def _introspect_db_constraints(
+    cur: Any,
+    engine: str,
+    table_names: list[str],
+) -> tuple[dict[str, list[dict[str, str]]], dict[str, list[str]]]:
+    """Introspect declared PK and FK constraints from PostgreSQL, MySQL, MSSQL, or Oracle."""
+    db_fks: dict[str, list[dict[str, str]]] = {}
+    db_pks: dict[str, list[str]] = {}
+    tbl_lookup = {t.lower(): t for t in table_names}
+
+    fk_sql = {
+        "postgresql": (
+            "SELECT tc.table_name, kcu.column_name, ccu.table_name AS ref_table, ccu.column_name AS ref_column "
+            "FROM information_schema.table_constraints tc "
+            "JOIN information_schema.key_column_usage kcu "
+            "ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema "
+            "JOIN information_schema.constraint_column_usage ccu "
+            "ON ccu.constraint_name = tc.constraint_name AND ccu.table_schema = tc.table_schema "
+            "WHERE tc.constraint_type = 'FOREIGN KEY' "
+            "AND tc.table_schema NOT IN ('pg_catalog', 'information_schema')"
+        ),
+        "mysql": (
+            "SELECT TABLE_NAME, COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME "
+            "FROM information_schema.KEY_COLUMN_USAGE "
+            "WHERE TABLE_SCHEMA = DATABASE() AND REFERENCED_TABLE_NAME IS NOT NULL"
+        ),
+        "mssql": (
+            "SELECT tp.name AS table_name, cp.name AS column_name, tr.name AS ref_table, cr.name AS ref_column "
+            "FROM sys.foreign_keys fk "
+            "JOIN sys.foreign_key_columns fkc ON fk.object_id = fkc.constraint_object_id "
+            "JOIN sys.tables tp ON fkc.parent_object_id = tp.object_id "
+            "JOIN sys.columns cp ON fkc.parent_object_id = cp.object_id AND fkc.parent_column_id = cp.column_id "
+            "JOIN sys.tables tr ON fkc.referenced_object_id = tr.object_id "
+            "JOIN sys.columns cr ON fkc.referenced_object_id = cr.object_id AND fkc.referenced_column_id = cr.column_id"
+        ),
+        "oracle": (
+            "SELECT a.table_name, a.column_name, c_pk.table_name AS ref_table, b.column_name AS ref_column "
+            "FROM USER_CONS_COLUMNS a "
+            "JOIN USER_CONSTRAINTS c ON a.constraint_name = c.constraint_name "
+            "JOIN USER_CONSTRAINTS c_pk ON c.r_constraint_name = c_pk.constraint_name "
+            "JOIN USER_CONS_COLUMNS b ON c_pk.constraint_name = b.constraint_name AND a.position = b.position "
+            "WHERE c.constraint_type = 'R'"
+        ),
+    }.get(engine)
+
+    pk_sql = {
+        "postgresql": (
+            "SELECT tc.table_name, kcu.column_name "
+            "FROM information_schema.table_constraints tc "
+            "JOIN information_schema.key_column_usage kcu "
+            "ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema "
+            "WHERE tc.constraint_type = 'PRIMARY KEY' "
+            "AND tc.table_schema NOT IN ('pg_catalog', 'information_schema') "
+            "ORDER BY tc.table_name, kcu.ordinal_position"
+        ),
+        "mysql": (
+            "SELECT TABLE_NAME, COLUMN_NAME "
+            "FROM information_schema.KEY_COLUMN_USAGE "
+            "WHERE TABLE_SCHEMA = DATABASE() AND CONSTRAINT_NAME = 'PRIMARY' "
+            "ORDER BY TABLE_NAME, ORDINAL_POSITION"
+        ),
+        "mssql": (
+            "SELECT t.name AS table_name, c.name AS column_name "
+            "FROM sys.key_constraints kc "
+            "JOIN sys.tables t ON kc.parent_object_id = t.object_id "
+            "JOIN sys.index_columns ic ON kc.parent_object_id = ic.object_id AND kc.unique_index_id = ic.index_id "
+            "JOIN sys.columns c ON ic.object_id = c.object_id AND ic.column_id = c.column_id "
+            "WHERE kc.type = 'PK' ORDER BY t.name, ic.key_ordinal"
+        ),
+        "oracle": (
+            "SELECT cols.table_name, cols.column_name "
+            "FROM USER_CONSTRAINTS cons "
+            "JOIN USER_CONS_COLUMNS cols ON cons.constraint_name = cols.constraint_name "
+            "WHERE cons.constraint_type = 'P' ORDER BY cols.table_name, cols.position"
+        ),
+    }.get(engine)
+
+    if fk_sql:
+        try:
+            cur.execute(fk_sql)
+            for r in cur.fetchall():
+                vals = _row_values(r)
+                if len(vals) < 4:
+                    continue
+                t_key = tbl_lookup.get(str(vals[0]).lower())
+                ref_key = tbl_lookup.get(str(vals[2]).lower())
+                if not t_key or not ref_key:
+                    continue
+                col, ref_col = str(vals[1]), str(vals[3])
+                entry = {"column": col, "ref_table": ref_key, "ref_column": ref_col, "source": "db_constraint"}
+                existing = db_fks.setdefault(t_key, [])
+                if not any(
+                    x.get("column") == col and x.get("ref_table") == ref_key and x.get("ref_column") == ref_col
+                    for x in existing
+                ):
+                    existing.append(entry)
+        except Exception:
+            pass
+
+    if pk_sql:
+        try:
+            cur.execute(pk_sql)
+            for r in cur.fetchall():
+                vals = _row_values(r)
+                if len(vals) < 2:
+                    continue
+                t_key = tbl_lookup.get(str(vals[0]).lower())
+                if not t_key:
+                    continue
+                col = str(vals[1])
+                pks = db_pks.setdefault(t_key, [])
+                if col not in pks:
+                    pks.append(col)
+        except Exception:
+            pass
+
+    return db_fks, db_pks
+
+
+def _merge_fk_entries(existing: list[dict[str, Any]], extra: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    merged = [dict(x) for x in (existing or []) if isinstance(x, dict)]
+    seen = {
+        (str(x.get("column", "")), str(x.get("ref_table", "")), str(x.get("ref_column", "")))
+        for x in merged
+    }
+    for x in extra or []:
+        if not isinstance(x, dict):
+            continue
+        key = (str(x.get("column", "")), str(x.get("ref_table", "")), str(x.get("ref_column", "")))
+        if key[0] and key[1] and key[2] and key not in seen:
+            seen.add(key)
+            merged.append(dict(x))
+    return merged
+
+
+def _infer_fk_cardinality_local(
+    dfs: dict[str, pd.DataFrame],
+    fk_by_table: dict[str, list[dict[str, Any]]],
+) -> dict[str, list[dict[str, Any]]]:
+    """Attach deterministic 1:1 / N:1 / 1:N / N:M cardinality to FK dicts when engine helper is unavailable."""
+    for src_tbl, fks in (fk_by_table or {}).items():
+        src_df = dfs.get(src_tbl)
+        for fk in fks:
+            if not isinstance(fk, dict) or fk.get("cardinality"):
+                continue
+            src_col = fk.get("column")
+            ref_tbl = fk.get("ref_table")
+            ref_col = fk.get("ref_column")
+            ref_df = dfs.get(ref_tbl) if ref_tbl else None
+            if (
+                src_df is None
+                or ref_df is None
+                or src_col not in src_df.columns
+                or ref_col not in ref_df.columns
+            ):
+                fk["cardinality"] = "N:1"
+                continue
+            s_nn = src_df[src_col].dropna()
+            r_nn = ref_df[ref_col].dropna()
+            src_unique = bool(len(s_nn) > 0 and s_nn.nunique() == len(s_nn))
+            ref_unique = bool(len(r_nn) > 0 and r_nn.nunique() == len(r_nn))
+            if src_unique and ref_unique:
+                fk["cardinality"] = "1:1"
+            elif ref_unique:
+                fk["cardinality"] = "N:1"
+            elif src_unique:
+                fk["cardinality"] = "1:N"
+            else:
+                fk["cardinality"] = "N:M"
+    return fk_by_table
+
+
+def build_ontology_from_connected_db(
+    integration_id: str,
+    table_names: Optional[list[str]] = None,
+    model_choice: Optional[str] = None,
+) -> dict[str, Any]:
     """Load tables from the connected database via MCP and rebuild the live Ontology & Knowledge Graph."""
     if _STATE_REF is None or _ENGINE_REF is None:
         raise RuntimeError("Ontology runtime is not bound.")
@@ -670,6 +850,8 @@ def build_ontology_from_connected_db(integration_id: str, table_names: Optional[
 
     engine = saved["engine"]
     dfs: dict[str, pd.DataFrame] = {}
+    db_fks_by_table: dict[str, list[dict[str, str]]] = {}
+    db_pks_by_table: dict[str, list[str]] = {}
 
     if engine == "postgresql":
         c, _ = _open_pg(saved)
@@ -695,7 +877,7 @@ def build_ontology_from_connected_db(integration_id: str, table_names: Optional[
         cur.execute(list_sql)
         tbl_rows = cur.fetchall()
         for r in tbl_rows:
-            vals = list(r.values()) if isinstance(r, dict) else list(r)
+            vals = _row_values(r)
             schema_n, tbl_n = str(vals[0]), str(vals[1])
             full_name = f"{schema_n}.{tbl_n}" if schema_n else tbl_n
             if table_names and tbl_n not in table_names and full_name not in table_names:
@@ -706,10 +888,12 @@ def build_ontology_from_connected_db(integration_id: str, table_names: Optional[
                 cols = [d[0] for d in (cur.description or [])]
                 data = cur.fetchall()
                 if cols:
-                    df_rows = [list(x.values()) if isinstance(x, dict) else list(x) for x in data]
+                    df_rows = [_row_values(x) for x in data]
                     dfs[tbl_n] = pd.DataFrame(df_rows, columns=cols)
             except Exception:
                 continue
+        if dfs:
+            db_fks_by_table, db_pks_by_table = _introspect_db_constraints(cur, engine, list(dfs.keys()))
     finally:
         c.close()
 
@@ -719,29 +903,103 @@ def build_ontology_from_connected_db(integration_id: str, table_names: Optional[
     ont_report = None
     kg_report = None
     profiler_usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "model": "deterministic"}
+    desc_usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "model": "deterministic"}
     ont_usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "model": "deterministic"}
     kg_usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "model": "deterministic"}
     postgres_ddl = ""
     schema_summary = []
     try:
-        ingest_model = "openai:gpt-4.1-mini" if _ENGINE_REF.is_openai_configured() else f"gemma:{_ENGINE_REF.LOCAL_LLM_MODEL}"
+        ingest_model = _ENGINE_REF.resolve_model_choice(model_choice)
         overlaps = _ENGINE_REF._detect_overlapping_columns(dfs)
         postgres_ddl, schema_summary, table_meta, preview_payload, profiler_usage = _ENGINE_REF._profile_schema_and_ddl(
             dfs, ingest_model, db_engine=engine
         )
         storage_backend = _ENGINE_REF._load_storage_backend(dfs, _ENGINE_REF.DB_PATH, postgres_ddl)
+
+        llm_col_semantics: dict[str, Any] = {}
+        if hasattr(_ENGINE_REF, "_subagent_column_descriptions_parallel"):
+            llm_col_semantics, desc_usage, _ = _ENGINE_REF._subagent_column_descriptions_parallel(dfs, ingest_model)
+        elif hasattr(_ENGINE_REF, "_subagent_column_describer"):
+            llm_col_semantics, desc_usage = _ENGINE_REF._subagent_column_describer(
+                dfs, schema_summary, preview_payload, ingest_model
+            )
+
         records, custom_ontology, ont_report, ont_usage = _ENGINE_REF._subagent_ontology_builder(
-            dfs, schema_summary, table_meta, postgres_ddl, preview_payload, overlaps, ingest_model
+            dfs,
+            schema_summary,
+            table_meta,
+            postgres_ddl,
+            preview_payload,
+            overlaps,
+            ingest_model,
+            llm_col_semantics,
         )
         G, kg_report, kg_usage, kg_spec = _ENGINE_REF._subagent_kg_builder(
             dfs, schema_summary, preview_payload, overlaps, ingest_model
         )
+
+        # Merge declared DB FKs into custom_ontology table cards & compute cardinality
+        for card in custom_ontology:
+            if card.get("kind") == "table":
+                t_id = card["id"]
+                if t_id in db_fks_by_table:
+                    card["foreign_keys"] = _merge_fk_entries(card.get("foreign_keys", []), db_fks_by_table[t_id])
+                if t_id in db_pks_by_table and not card.get("primary_key"):
+                    card["primary_key"] = db_pks_by_table[t_id]
+
+        col_sem_by_table = {
+            c["id"]: c.get("column_semantics", {})
+            for c in custom_ontology
+            if c.get("kind") == "table" and c.get("column_semantics")
+        }
+        fk_by_table = {
+            c["id"]: c.get("foreign_keys", [])
+            for c in custom_ontology
+            if c.get("kind") == "table" and c.get("foreign_keys")
+        }
+        if hasattr(_ENGINE_REF, "_infer_fk_cardinality"):
+            fk_by_table = _ENGINE_REF._infer_fk_cardinality(dfs, fk_by_table)
+        else:
+            fk_by_table = _infer_fk_cardinality_local(dfs, fk_by_table)
+        for card in custom_ontology:
+            if card.get("kind") == "table" and card["id"] in fk_by_table:
+                card["foreign_keys"] = fk_by_table[card["id"]]
+
+        if col_sem_by_table:
+            G, _ = _ENGINE_REF._build_custom_kg(
+                dfs,
+                list(dfs.keys()),
+                kg_spec.get("inferred_nodes", {}),
+                kg_spec.get("inferred_edges", []),
+                kg_spec.get("entity_hubs", []),
+                kg_spec.get("overlaps", []),
+                G=_ENGINE_REF.nx.DiGraph() if hasattr(_ENGINE_REF, "nx") else G.__class__(),
+                is_core_flight=False,
+                column_semantics=col_sem_by_table,
+            )
+        G.graph["column_semantics"] = col_sem_by_table
+        G.graph["foreign_keys"] = fk_by_table
+        if db_pks_by_table:
+            G.graph["primary_keys"] = db_pks_by_table
+
+        for card in custom_ontology:
+            if card.get("kind") == "table":
+                t_id = card["id"]
+                t_nodes = [
+                    {"id": str(n), "label": str(d.get("label", n)), "type": str(d.get("type", "Entity"))}
+                    for n, d in G.nodes(data=True)
+                    if d.get("table") == t_id or str(n).startswith(f"{t_id}#")
+                ][:30]
+                card["held_nodes"] = t_nodes
+                card["kg_nodes"] = [x["id"] for x in t_nodes]
+
         custom_ontology.append({"id": "__kg_spec__", "kind": "kg_spec", "kg_spec": kg_spec})
-        vectors = _ENGINE_REF.embed_texts([r[3] for r in records])
-        total_usage = _ENGINE_REF._sum_usage(profiler_usage, ont_usage, kg_usage)
+        vectors = _ENGINE_REF.embed_texts([r[3] for r in records], allow_openai=ingest_model.startswith("openai:"))
+        total_usage = _ENGINE_REF._sum_usage(profiler_usage, desc_usage, ont_usage, kg_usage)
         print(
             f"[MCP ONTOLOGY] tables={len(dfs)} ({storage_backend}) kg={G.number_of_nodes()}n/{G.number_of_edges()}e "
             f"profiler(in={profiler_usage.get('input_tokens', 0)}, out={profiler_usage.get('output_tokens', 0)}) "
+            f"desc(in={desc_usage.get('input_tokens', 0)}, out={desc_usage.get('output_tokens', 0)}) "
             f"ontology(in={ont_usage.get('input_tokens', 0)}, out={ont_usage.get('output_tokens', 0)}) "
             f"kg(in={kg_usage.get('input_tokens', 0)}, out={kg_usage.get('output_tokens', 0)}) "
             f"total(in={total_usage['input_tokens']}, out={total_usage['output_tokens']}, total={total_usage['total_tokens']})"
@@ -758,19 +1016,56 @@ def build_ontology_from_connected_db(integration_id: str, table_names: Optional[
         db_node_id = f"db:{saved.get('database') or engine}"
         G.add_node(db_node_id, type="Entity", label=str(saved.get("database") or engine))
 
+        overlaps = _ENGINE_REF._detect_overlapping_columns(dfs) if hasattr(_ENGINE_REF, "_detect_overlapping_columns") else []
+        overlap_fks_by_table: dict[str, list[dict[str, Any]]] = {}
+        for ov in overlaps:
+            if isinstance(ov, dict) and ov.get("from_table") and ov.get("to_table") and ov.get("column"):
+                overlap_fks_by_table.setdefault(ov["from_table"], []).append({
+                    "column": ov["column"],
+                    "ref_table": ov["to_table"],
+                    "ref_column": ov.get("ref_column", ov["column"]),
+                    "source": "overlap",
+                })
+
+        fk_by_table: dict[str, list[dict[str, Any]]] = {}
+        for tbl_name in dfs:
+            merged_fks = _merge_fk_entries(db_fks_by_table.get(tbl_name, []), overlap_fks_by_table.get(tbl_name, []))
+            if merged_fks:
+                fk_by_table[tbl_name] = merged_fks
+        if hasattr(_ENGINE_REF, "_infer_fk_cardinality"):
+            fk_by_table = _ENGINE_REF._infer_fk_cardinality(dfs, fk_by_table)
+        else:
+            fk_by_table = _infer_fk_cardinality_local(dfs, fk_by_table)
+
+        col_sem_by_table: dict[str, dict[str, dict[str, Any]]] = {}
         for tbl_name, df in dfs.items():
             tbl_node_id = f"table:{tbl_name}"
             G.add_node(tbl_node_id, type="Table", label=tbl_name, rows=int(len(df)))
             G.add_edge(db_node_id, tbl_node_id, relation="HAS_TABLE")
             cols_str = ", ".join(f"{c} ({df[c].dtype})" for c in df.columns[:12])
+            t_col_sem = {
+                str(c): {
+                    "full_form": str(c).replace("_", " "),
+                    "meaning": f"Column {c} ({df[c].dtype}) in {tbl_name}",
+                    "synonyms": [str(c)],
+                }
+                for c in df.columns
+            }
+            col_sem_by_table[tbl_name] = t_col_sem
+            t_fks = fk_by_table.get(tbl_name, [])
             custom_ontology.append({
                 "id": tbl_name,
+                "kind": "table",
+                "label": tbl_name,
                 "name": tbl_name,
                 "type": "Table",
                 "description": f"Database table {tbl_name} ({len(df)} rows). Columns: {cols_str}",
                 "columns": [str(c) for c in df.columns],
+                "primary_key": db_pks_by_table.get(tbl_name, []),
+                "foreign_keys": t_fks,
+                "column_semantics": t_col_sem,
             })
-            records.append((tbl_name, "Table", tbl_name, f"{tbl_name}: {cols_str}"))
+            records.append((tbl_name, "table", tbl_name, f"{tbl_name}: {cols_str}"))
 
             # Add sample entity nodes from first 20 rows (first non-null text/id column)
             for idx, row in df.head(20).iterrows():
@@ -778,6 +1073,11 @@ def build_ontology_from_connected_db(integration_id: str, table_names: Optional[
                 row_id = f"{tbl_name}:{row_label}:{idx}"
                 G.add_node(row_id, type="Entity", label=row_label[:40], table=tbl_name)
                 G.add_edge(tbl_node_id, row_id, relation="CONTAINS_ROW")
+
+        G.graph["column_semantics"] = col_sem_by_table
+        G.graph["foreign_keys"] = fk_by_table
+        if db_pks_by_table:
+            G.graph["primary_keys"] = db_pks_by_table
 
         vectors = np.zeros((len(records), 768), dtype=np.float64)
 
@@ -788,8 +1088,10 @@ def build_ontology_from_connected_db(integration_id: str, table_names: Optional[
     _STATE_REF["vectors"] = vectors
     _STATE_REF["G"] = G
     _STATE_REF["custom_ontology"] = custom_ontology
+    if ont_report and ont_report.get("suggested_questions"):
+        _STATE_REF["sample_questions"] = ont_report.get("suggested_questions", [])[:5]
 
-    total_usage = _ENGINE_REF._sum_usage(profiler_usage, ont_usage, kg_usage)
+    total_usage = _ENGINE_REF._sum_usage(profiler_usage, desc_usage, ont_usage, kg_usage)
     token_usage = {
         "schema_profiler": profiler_usage,
         "ontology_builder": ont_usage,

@@ -890,48 +890,46 @@ def _is_sentinel_or_null(val) -> bool:
 
 
 def _extract_smart_sample_rows(df: pd.DataFrame, max_rows: int = 6) -> list[dict]:
-    """Select up to 3 completely filled rows, or iteratively cover all non-dead columns."""
+    """Select up to 3 completely filled rows, or iteratively cover all non-dead columns (vectorized LIMIT 500)."""
     if df is None or df.empty:
         return []
-    all_cols = list(df.columns)
+    df_scan = df.head(500)
+    all_cols = list(df_scan.columns)
     n_cols = len(all_cols)
-    filled_cols: list[set] = []
-    non_dead_cols: set = set()
-    for _, row in df.iterrows():
-        fset = {c for c in all_cols if not _is_sentinel_or_null(row[c])}
-        filled_cols.append(fset)
-        non_dead_cols |= fset
-
-    full_indices = [i for i, fset in enumerate(filled_cols) if len(fset) == n_cols]
+    sentinel_set = {s.lower() for s in STANDARD_SENTINELS}
+    mask_cols = []
+    for c in all_cols:
+        s = df_scan[c]
+        non_na = s.notna()
+        if pd.api.types.is_object_dtype(s) or pd.api.types.is_string_dtype(s):
+            s_str = s.astype(str).str.strip().str.lower()
+            non_na = non_na & (s_str != "") & (~s_str.isin(sentinel_set))
+        mask_cols.append(non_na.to_numpy())
+    mask_mat = np.column_stack(mask_cols) if mask_cols else np.zeros((len(df_scan), 0), dtype=bool)
+    filled_counts = mask_mat.sum(axis=1)
+    full_indices = np.where(filled_counts == n_cols)[0].tolist()
     if full_indices:
         picked = full_indices[:min(3, max_rows)]
     else:
+        col_has_data = mask_mat.any(axis=0)
+        uncovered_mask = col_has_data.copy()
         picked = []
-        uncovered = set(non_dead_cols)
         used = set()
-        while uncovered and len(picked) < max_rows:
-            best_i = None
-            best_gain = -1
-            best_total = -1
-            for i, fset in enumerate(filled_cols):
-                if i in used:
-                    continue
-                gain = len(fset & uncovered)
-                tot = len(fset)
-                if gain > best_gain or (gain == best_gain and tot > best_total):
-                    best_gain = gain
-                    best_total = tot
-                    best_i = i
-            if best_i is None or best_gain <= 0:
+        while uncovered_mask.any() and len(picked) < max_rows:
+            gains = (mask_mat & uncovered_mask).sum(axis=1)
+            for u in used:
+                gains[u] = -1
+            best_i = int(np.argmax(gains))
+            if gains[best_i] <= 0:
                 break
             picked.append(best_i)
             used.add(best_i)
-            uncovered -= filled_cols[best_i]
+            uncovered_mask &= ~mask_mat[best_i]
         if not picked:
-            picked = list(range(min(3, len(df))))
+            picked = list(range(min(3, len(df_scan))))
 
     return [
-        {str(k): _json_safe_value(v) for k, v in df.iloc[i].items()}
+        {str(k): _json_safe_value(v) for k, v in df_scan.iloc[i].items()}
         for i in picked
     ]
 
@@ -1603,7 +1601,16 @@ def _build_custom_kg(
         for idx, sr in sdf.iterrows():
             sv = sr[sc]
             if pd.notna(sv) and str(sv) in t_lookup and (st, idx) in row_node_ids:
-                G.add_edge(row_node_ids[(st, idx)], t_lookup[str(sv)], rel=rel)
+                G.add_edge(
+                    row_node_ids[(st, idx)],
+                    t_lookup[str(sv)],
+                    rel=rel,
+                    source_table=st,
+                    source_col=sc,
+                    target_table=tt,
+                    target_col=tc,
+                    cardinality=edge.get("cardinality", "N:1"),
+                )
 
     def _link_hub_column(tname: str, col: str, entity_type: str, rel: str):
         if tname not in dfs or col not in dfs[tname].columns:
@@ -1806,6 +1813,10 @@ def load_workbook_with_agents(excel_path: str = DEFAULT_EXCEL_PATH, db_path: str
         for c in custom_ontology
         if c.get("kind") == "table" and c.get("foreign_keys")
     }
+    fk_by_table = _infer_fk_cardinality(dfs, fk_by_table)
+    for c in custom_ontology:
+        if c.get("kind") == "table" and c.get("id") in fk_by_table:
+            c["foreign_keys"] = fk_by_table[c["id"]]
     G.graph["foreign_keys"] = fk_by_table
     if not set(CORE_FLIGHT_SHEETS).issubset(dfs.keys()) and col_sem_by_table:
         G, _ = _build_custom_kg(
@@ -1869,7 +1880,7 @@ def load_workbook_with_agents(excel_path: str = DEFAULT_EXCEL_PATH, db_path: str
 def build_kg(dfs: dict, custom_ontology: list[dict] = None) -> nx.DiGraph:
     G = nx.DiGraph()
     if set(CORE_FLIGHT_SHEETS).issubset(dfs.keys()):
-        G.graph["foreign_keys"] = {
+        G.graph["foreign_keys"] = _infer_fk_cardinality(dfs, {
             "flights": [
                 {"column": "carrier_cd", "ref_table": "airlines", "ref_column": "carrier_cd"},
                 {"column": "orig_iata", "ref_table": "airports", "ref_column": "iata_code"},
@@ -1879,7 +1890,7 @@ def build_kg(dfs: dict, custom_ontology: list[dict] = None) -> nx.DiGraph:
             "ops_notes": [
                 {"column": "ref_id", "ref_table": "flights", "ref_column": "flight_id"},
             ],
-        }
+        })
         for _, r in dfs["airlines"].iterrows():
             G.add_node(
                 str(r["carrier_cd"]),
@@ -1955,7 +1966,7 @@ def build_kg(dfs: dict, custom_ontology: list[dict] = None) -> nx.DiGraph:
                     if item.get("foreign_keys"):
                         fk_by_table[item["id"]] = item["foreign_keys"]
         G.graph["column_semantics"] = col_sem_by_table
-        G.graph["foreign_keys"] = fk_by_table
+        G.graph["foreign_keys"] = _infer_fk_cardinality(dfs, fk_by_table)
         _build_custom_kg(
             dfs,
             list(dfs.keys()),
@@ -2858,6 +2869,8 @@ def _compact_profile_for_sql(
                     {c: (tctx.get(c) or [None] * n_rows)[i] for c in cols_list[:20]}
                     for i in range(n_rows)
                 ]
+        if isinstance(tctx.get("_live_filter_values"), dict) and tctx["_live_filter_values"]:
+            t_entry["_live_filter_values"] = tctx["_live_filter_values"]
         out[tname] = t_entry
     raw = json.dumps(out, default=str)
     if len(raw) > max_chars and include_samples:
@@ -2930,33 +2943,297 @@ def _validate_sql_columns(sql: str, table_cols_map: dict[str, list[str]]) -> lis
     return list(dict.fromkeys(errors))
 
 
+def _infer_fk_cardinality(
+    dfs: dict[str, pd.DataFrame],
+    fk_by_table: dict[str, list[dict]],
+) -> dict[str, list[dict]]:
+    """Deterministically infer 1:1, N:1, 1:N, N:M cardinality and fanout_risk for every FK edge."""
+    if not fk_by_table:
+        return {}
+    sentinel_set = {s.lower() for s in STANDARD_SENTINELS}
+
+    def _pk_for(tname: str) -> str:
+        df = (dfs or {}).get(tname)
+        if df is None or df.empty:
+            return "id"
+        cols = [str(c) for c in df.columns]
+        if "id" in cols:
+            return "id"
+        for c in cols:
+            s = df[c].dropna()
+            if len(s) > 0 and s.nunique() == len(df):
+                return c
+        return cols[0] if cols else "id"
+
+    def _is_unique_col(tname: str, col: str) -> bool:
+        df = (dfs or {}).get(tname)
+        if df is None or col not in df.columns or df.empty:
+            return col.lower() == "id"
+        s = df[col].dropna()
+        if s.empty:
+            return col.lower() == "id"
+        s_str = s.astype(str).str.strip()
+        s_clean = s_str[(s_str != "") & (~s_str.str.lower().isin(sentinel_set))]
+        if s_clean.empty:
+            return col.lower() == "id"
+        return int(s_clean.nunique()) == int(len(s_clean))
+
+    enriched: dict[str, list[dict]] = {}
+    for t1, fks in fk_by_table.items():
+        out_list = []
+        for fk in (fks or []):
+            if not isinstance(fk, dict):
+                continue
+            c1 = str(fk.get("column") or "")
+            t2 = str(fk.get("ref_table") or "")
+            c2 = str(fk.get("ref_column") or "")
+            u1 = _is_unique_col(t1, c1)
+            u2 = _is_unique_col(t2, c2)
+            if u1 and u2:
+                card, rev = "1:1", "1:1"
+            elif (not u1) and u2:
+                card, rev = "N:1", "1:N"
+            elif u1 and (not u2):
+                card, rev = "1:N", "N:1"
+            else:
+                card, rev = "N:M", "N:M"
+            out_list.append({
+                **fk,
+                "cardinality": card,
+                "reverse_cardinality": rev,
+                "fanout_risk": card in ("1:N", "N:M"),
+                "source_pk": _pk_for(t1),
+                "target_pk": _pk_for(t2),
+            })
+        enriched[t1] = out_list
+    return enriched
+
+
+_ONT_STOPWORDS = {
+    "what", "which", "how", "many", "much", "the", "and", "for", "with", "from",
+    "all", "are", "was", "were", "that", "this", "have", "has", "had", "into",
+    "same", "different", "total", "number", "count", "list", "show", "give",
+    "find", "get", "there", "their", "about", "where", "when", "does", "been",
+}
+
+
+def _ont_tokenize(text: str) -> list[str]:
+    """Identifier-aware tokenizer splitting snake_case, camelCase/PascalCase, and singularizing stems."""
+    if not text:
+        return []
+    parts = re.split(r"[^A-Za-z0-9]+", str(text))
+    tokens = []
+    for p in parts:
+        if not p:
+            continue
+        p_split = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", p)
+        p_split = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", p_split)
+        for sub in p_split.split():
+            low = sub.lower()
+            if len(low) >= 2 and low not in _ONT_STOPWORDS:
+                tokens.append(low)
+                if len(low) > 3 and low.endswith("s") and not low.endswith(("ss", "us", "is")):
+                    tokens.append(low[:-1])
+    return list(dict.fromkeys(tokens))
+
+
+def _ontology_match_tables_and_cols(
+    question: str,
+    records: list,
+    col_sem_by_table: dict = None,
+    table_cols_map: dict[str, list[str]] = None,
+    top_k_tables: int = 8,
+) -> dict:
+    """Zero-token deterministic Ontology matcher using camelCase/snake_case, n-gram, and semantic metadata."""
+    q_low = (question or "").lower()
+    q_tokens = _ont_tokenize(question)
+    q_set = set(q_tokens)
+    t_summaries = {
+        str(r[0]): str(r[3]).split("Columns:")[0]
+        for r in (records or [])
+        if isinstance(r, (list, tuple)) and len(r) >= 4 and r[1] == "table"
+    }
+    all_tables = list((table_cols_map or {}).keys()) or list(t_summaries.keys())
+    table_scores: dict[str, float] = {}
+    matched_columns: dict[str, list[str]] = {}
+    matched_reasons: dict[str, list[str]] = {}
+
+    for tid in all_tables:
+        t_low = tid.lower()
+        t_toks = set(_ont_tokenize(tid))
+        sum_toks = set(_ont_tokenize(t_summaries.get(tid, "")))
+        score = 0.0
+        reasons = []
+        for qt in q_tokens:
+            if qt in t_toks:
+                score += 4.0
+                reasons.append(f"table_tok:{qt}")
+            elif len(qt) >= 4 and qt in t_low:
+                score += 3.5
+                reasons.append(f"table_sub:{qt}")
+            if qt in sum_toks:
+                score += 1.5
+        if len(t_toks) <= 1 and len(t_low) >= 6 and score < 4.0:
+            t_grams = {t_low[i:i + 4] for i in range(len(t_low) - 3)}
+            q_grams = {qt[i:i + 4] for qt in q_tokens if len(qt) >= 4 for i in range(len(qt) - 3)}
+            if len(t_grams & q_grams) >= 2:
+                score += 2.0
+                reasons.append("table_4gram")
+
+        t_sem = (col_sem_by_table or {}).get(tid, {})
+        col_scored = []
+        for col in (table_cols_map or {}).get(tid, []):
+            c_str = str(col)
+            sem = t_sem.get(c_str, {}) if isinstance(t_sem, dict) else {}
+            if sem.get("is_dead_column"):
+                continue
+            c_low = c_str.lower()
+            c_toks = set(_ont_tokenize(c_str))
+            ff_toks = set(_ont_tokenize(str(sem.get("full_form", ""))))
+            syn_toks = set(_ont_tokenize(" ".join(sem.get("synonyms", []) if isinstance(sem.get("synonyms"), list) else [])))
+            m_toks = set(_ont_tokenize(f"{sem.get('meaning', '')} {sem.get('description', '')}"))
+            cs = 0.0
+            for qt in q_set:
+                if qt in c_toks or (len(qt) >= 4 and qt in c_low):
+                    cs += 4.0
+                if qt in ff_toks or qt in syn_toks:
+                    cs += 3.5
+                if qt in m_toks:
+                    cs += 1.5
+            if c_low in q_low and len(c_low) >= 3:
+                cs += 2.0
+            if cs > 0:
+                col_scored.append((cs, c_str))
+        col_scored.sort(key=lambda x: (-x[0], x[1]))
+        if col_scored:
+            matched_columns[tid] = [c for _, c in col_scored[:10]]
+            score += min(8.0, 0.6 * sum(s for s, _ in col_scored[:3]))
+            reasons.extend(f"col:{c}" for _, c in col_scored[:4])
+        if score > 0:
+            table_scores[tid] = round(score, 2)
+            matched_reasons[tid] = list(dict.fromkeys(reasons))
+
+    ranked = sorted(table_scores.keys(), key=lambda t: (-table_scores[t], t))[:top_k_tables]
+    return {
+        "ranked_tables": ranked,
+        "table_scores": table_scores,
+        "matched_columns": matched_columns,
+        "matched_reasons": matched_reasons,
+    }
+
+
+def _live_probe_filter_columns(
+    question: str,
+    selected_tables: list[str],
+    selected_cols_map: dict[str, list[str]],
+    dfs: dict = None,
+    db_path: str = DB_PATH,
+    col_sem_by_table: dict = None,
+    max_vals: int = 10,
+    max_cols_per_table: int = 6,
+) -> dict[str, dict[str, list]]:
+    """0-token live SELECT DISTINCT probe (up to 10 values) for filter/flag/status/categorical columns."""
+    q_toks = set(_ont_tokenize(question))
+    flag_pat = re.compile(r"(?:_flg|flag|status|state|type|code|cat|city|country|unit|uom|level|active|^is_|^has_)", re.I)
+    skip_pat = re.compile(r"^(?:id|uuid|createdat|updatedat)$|(?:_id|id)$", re.I)
+    probed: dict[str, dict[str, list]] = {}
+    conn = None
+    try:
+        if dfs is None:
+            conn = sqlite3.connect(db_path)
+        for t in (selected_tables or []):
+            t_sem = (col_sem_by_table or {}).get(t, {})
+            cand_cols = list(selected_cols_map.get(t, []))
+            if dfs is not None and t in dfs:
+                for c in dfs[t].columns:
+                    cs = str(c)
+                    if cs not in cand_cols and (set(_ont_tokenize(cs)) & q_toks):
+                        cand_cols.append(cs)
+            scored = []
+            for c in cand_cols:
+                sem = t_sem.get(c, {}) if isinstance(t_sem, dict) else {}
+                if sem.get("is_dead_column"):
+                    continue
+                c_toks = set(_ont_tokenize(c)) | set(_ont_tokenize(str(sem.get("full_form", ""))))
+                sc = 0
+                if c_toks & q_toks:
+                    sc += 3
+                if flag_pat.search(c):
+                    sc += 2
+                if skip_pat.match(c) and not (c_toks & q_toks):
+                    sc -= 3
+                if sc >= 2:
+                    scored.append((sc, c))
+            scored.sort(key=lambda x: (-x[0], x[1]))
+            t_vals: dict[str, list] = {}
+            for _, c in scored[:max_cols_per_table]:
+                vals = []
+                if dfs is not None and t in dfs and c in dfs[t].columns:
+                    s = dfs[t][c].dropna()
+                    if pd.api.types.is_object_dtype(s) or pd.api.types.is_string_dtype(s):
+                        s = s[s.astype(str).str.strip() != ""]
+                    uniq = s.unique()
+                    prioritized = []
+                    for v in uniq:
+                        sv = str(v).lower()
+                        if any(qt in sv for qt in q_toks if len(qt) >= 3):
+                            prioritized.append(_json_safe_value(v))
+                        if len(prioritized) >= 5:
+                            break
+                    rest = [_json_safe_value(v) for v in uniq[:max_vals] if _json_safe_value(v) not in prioritized]
+                    vals = (prioritized + rest)[:max_vals]
+                elif conn is not None:
+                    c_esc = c.replace('"', '""')
+                    t_esc = t.replace('"', '""')
+                    try:
+                        rows = pd.read_sql_query(
+                            f'SELECT DISTINCT "{c_esc}" FROM "{t_esc}" WHERE "{c_esc}" IS NOT NULL AND TRIM(CAST("{c_esc}" AS TEXT)) != "" LIMIT {max_vals}',
+                            conn,
+                        )
+                        vals = [_json_safe_value(v) for v in rows.iloc[:, 0].tolist()]
+                    except Exception:
+                        vals = []
+                if vals:
+                    t_vals[c] = vals
+            if t_vals:
+                probed[t] = t_vals
+    finally:
+        if conn is not None:
+            conn.close()
+    return probed
+
+
 def _build_fk_join_hints(
     table_cols_map: dict[str, list[str]],
     G: nx.DiGraph = None,
     selected_tables: list[str] = None,
+    dfs: dict = None,
 ) -> dict:
-    """Build schema-validated FK join hints, 2-hop bridge paths, and pinned join columns."""
+    """Build weighted schema KG shortest-path join plan, bridge tables, pinned cols, and cardinality rules."""
     cols_lookup = {t: {c.lower(): c for c in cols} for t, cols in (table_cols_map or {}).items()}
-    adj: dict[str, list[tuple[str, str, str]]] = {}
-    edge_strs: list[str] = []
-    seen_edges: set[tuple[str, str, str, str]] = set()
+    schema_G = nx.Graph()
+    for t in (table_cols_map or {}):
+        schema_G.add_node(t)
+    edge_records: dict[tuple[str, str], dict] = {}
     pinned_cols: dict[str, set[str]] = {t: set() for t in (table_cols_map or {})}
 
-    def _add_edge(t1: str, c1: str, t2: str, c2: str):
+    def _add_edge(t1: str, c1: str, t2: str, c2: str, weight: int, card: str = ""):
         if t1 == t2 or t1 not in cols_lookup or t2 not in cols_lookup:
             return
         rc1 = cols_lookup[t1].get(str(c1).lower())
         rc2 = cols_lookup[t2].get(str(c2).lower())
         if not rc1 or not rc2:
             return
-        key = tuple(sorted([(t1, rc1), (t2, rc2)]))
-        flat = (key[0][0], key[0][1], key[1][0], key[1][1])
-        if flat in seen_edges:
-            return
-        seen_edges.add(flat)
-        edge_strs.append(f"{t1}.{rc1} = {t2}.{rc2}")
-        adj.setdefault(t1, []).append((t2, rc1, rc2))
-        adj.setdefault(t2, []).append((t1, rc2, rc1))
+        pair = tuple(sorted([t1, t2]))
+        c_pair = (rc1, rc2) if pair[0] == t1 else (rc2, rc1)
+        prev = edge_records.get(pair)
+        if prev is None or weight < prev["weight"]:
+            edge_records[pair] = {
+                "t1": t1, "c1": rc1, "t2": t2, "c2": rc2,
+                "weight": weight, "card": card or prev["card"] if prev else card,
+                "c_pair": c_pair,
+            }
+            schema_G.add_edge(t1, t2, weight=weight, t1=t1, c1=rc1, t2=t2, c2=rc2, card=card)
         pinned_cols.setdefault(t1, set()).add(rc1)
         pinned_cols.setdefault(t2, set()).add(rc2)
 
@@ -2964,12 +3241,11 @@ def _build_fk_join_hints(
         for t1, fks in (G.graph.get("foreign_keys") or {}).items():
             for fk in (fks or []):
                 if isinstance(fk, dict):
-                    _add_edge(t1, fk.get("column", ""), fk.get("ref_table", ""), fk.get("ref_column", ""))
+                    _add_edge(t1, fk.get("column", ""), fk.get("ref_table", ""), fk.get("ref_column", ""), weight=1, card=str(fk.get("cardinality") or ""))
         for u, v, d in G.edges(data=True):
             if isinstance(d, dict) and d.get("source_table") and d.get("target_table"):
-                _add_edge(d["source_table"], d.get("source_col", ""), d["target_table"], d.get("target_col", ""))
+                _add_edge(d["source_table"], d.get("source_col", ""), d["target_table"], d.get("target_col", ""), weight=1, card=str(d.get("cardinality") or ""))
 
-    # Deterministic ID-overlap inference (*Id / *_id shared, and <stem>Id -> <table>.id)
     table_names = list((table_cols_map or {}).keys())
     id_owners: dict[str, list[tuple[str, str]]] = {}
     for t in table_names:
@@ -2981,36 +3257,81 @@ def _build_fk_join_hints(
                 if stem and len(stem) >= 3:
                     for t2 in table_names:
                         if t2 != t and "id" in cols_lookup[t2] and stem in t2.lower():
-                            _add_edge(t, c, t2, cols_lookup[t2]["id"])
+                            _add_edge(t, c, t2, cols_lookup[t2]["id"], weight=2, card="N:1")
     for _, owners in id_owners.items():
         if len(owners) >= 2:
             for i in range(len(owners)):
                 for j in range(i + 1, len(owners)):
-                    _add_edge(owners[i][0], owners[i][1], owners[j][0], owners[j][1])
+                    _add_edge(owners[i][0], owners[i][1], owners[j][0], owners[j][1], weight=4, card="N:M")
 
+    # Infer cardinality on any edge still lacking card when dfs is available
+    if dfs:
+        raw_fk_map: dict[str, list[dict]] = {}
+        for rec in edge_records.values():
+            if not rec["card"]:
+                raw_fk_map.setdefault(rec["t1"], []).append({"column": rec["c1"], "ref_table": rec["t2"], "ref_column": rec["c2"]})
+        if raw_fk_map:
+            inf_map = _infer_fk_cardinality(dfs, raw_fk_map)
+            for t1, fks in inf_map.items():
+                for fk in fks:
+                    pair = tuple(sorted([t1, fk["ref_table"]]))
+                    if pair in edge_records:
+                        edge_records[pair]["card"] = fk.get("cardinality", "")
+
+    def _fmt(rec: dict) -> str:
+        c_tag = f" [{rec['card']}]" if rec.get("card") else ""
+        return f"{rec['t1']}.{rec['c1']} = {rec['t2']}.{rec['c2']}{c_tag}"
+
+    edge_strs = [_fmt(r) for r in sorted(edge_records.values(), key=lambda x: (x["weight"], x["t1"], x["t2"]))]
     sel_set = set(selected_tables) if selected_tables else None
     filtered_edges = [
-        e for e in edge_strs
-        if sel_set is None or (e.split(" = ")[0].split(".")[0] in sel_set and e.split(" = ")[1].split(".")[0] in sel_set)
+        _fmt(r) for r in edge_records.values()
+        if sel_set is None or (r["t1"] in sel_set and r["t2"] in sel_set)
     ]
+
+    bridge_tables: list[str] = []
     bridge_paths: list[str] = []
     if sel_set and len(sel_set) >= 2:
-        sel_list = list(sel_set)
+        sel_list = [t for t in selected_tables if t in schema_G]
         for i in range(len(sel_list)):
             for j in range(i + 1, len(sel_list)):
                 a, b = sel_list[i], sel_list[j]
-                if any(nb == b for nb, _, _ in adj.get(a, [])):
+                try:
+                    path = nx.shortest_path(schema_G, a, b, weight="weight")
+                    if 3 <= len(path) <= 4:
+                        hops = []
+                        for k in range(len(path) - 1):
+                            u, v = path[k], path[k + 1]
+                            pair = tuple(sorted([u, v]))
+                            rec = edge_records.get(pair)
+                            if rec:
+                                hops.append(_fmt(rec))
+                                pinned_cols.setdefault(rec["t1"], set()).add(rec["c1"])
+                                pinned_cols.setdefault(rec["t2"], set()).add(rec["c2"])
+                            if u not in sel_set and u not in bridge_tables:
+                                bridge_tables.append(u)
+                            if v not in sel_set and v not in bridge_tables:
+                                bridge_tables.append(v)
+                        if hops:
+                            bridge_paths.append(" AND ".join(hops))
+                except nx.NetworkXNoPath:
                     continue
-                for mid, ac, mc1 in adj.get(a, []):
-                    for nb, mc2, bc in adj.get(mid, []):
-                        if nb == b:
-                            bridge_paths.append(f"{a}.{ac} = {mid}.{mc1} AND {mid}.{mc2} = {b}.{bc}")
-                            pinned_cols.setdefault(a, set()).add(ac)
-                            pinned_cols.setdefault(mid, set()).update([mc1, mc2])
-                            pinned_cols.setdefault(b, set()).add(bc)
-                            break
 
-    lines = (filtered_edges[:12] + bridge_paths[:4]) if (filtered_edges or bridge_paths) else edge_strs[:15]
+    # Auto-inject COUNT(DISTINCT pk) / fan-out guard rules for N:1 / 1:N / N:M joins
+    cardinality_rules: list[str] = []
+    active_tables = (sel_set or set()) | set(bridge_tables)
+    for rec in edge_records.values():
+        if active_tables and not (rec["t1"] in active_tables and rec["t2"] in active_tables):
+            continue
+        card = rec.get("card", "")
+        if card in ("1:N", "N:1", "N:M"):
+            entity_tbl = rec["t1"] if card == "N:1" else rec["t2"]
+            pk_col = "id" if "id" in cols_lookup.get(entity_tbl, {}) else (table_cols_map.get(entity_tbl, ["id"])[0])
+            cardinality_rules.append(
+                f"FAN-OUT GUARD ({rec['t1']}->{rec['t2']} {card}): When counting or aggregating {entity_tbl}, ALWAYS use COUNT(DISTINCT {entity_tbl}.{pk_col}) or pre-aggregate in a CTE — never COUNT(*) or un-deduplicated SUM/AVG()."
+            )
+
+    lines = (filtered_edges[:10] + bridge_paths[:4]) if (filtered_edges or bridge_paths) else edge_strs[:15]
     hint_text = (
         "Use ONLY exact table.col pairs below; NEVER invent a column on a table:\n" + "\n".join(f"- {ln}" for ln in lines)
         if lines else ""
@@ -3018,8 +3339,10 @@ def _build_fk_join_hints(
     return {
         "edges": filtered_edges or edge_strs[:15],
         "bridge_paths": bridge_paths[:4],
+        "bridge_tables": bridge_tables,
+        "cardinality_rules": list(dict.fromkeys(cardinality_rules))[:5],
         "pinned_cols": pinned_cols,
-        "text": hint_text[:900],
+        "text": hint_text[:1000],
     }
 
 
@@ -3035,6 +3358,8 @@ def _verifier_ontology_rule_auditor(
     sample_context: dict = None,
     res_df=None,
     table_cols_map: dict[str, list[str]] = None,
+    ont_matches: dict = None,
+    fk_cardinality: dict = None,
 ) -> dict:
     """Agent 1: Deterministic Ontology & KPI Rule Auditor (0ms)."""
     q_low = question.lower()
@@ -3121,11 +3446,20 @@ def _verifier_ontology_rule_auditor(
                                     )
                                     failure_type = failure_type or "unnormalized_string"
                                     break
-        # 4. Cartesian fan-out / COUNT(*) across multi-table JOINs (#210)
+        # 4. Cartesian fan-out / COUNT(*) / SUM / AVG across multi-table 1:N JOINs (#210, #248)
         has_join = bool(re.search(r'\bjoin\b', sql_low) or re.search(r'\bfrom\s+["`\[]?[a-z_]\w*["`\]]?(?:\s+(?:as\s+)?[a-z_]\w*)?\s*,\s*["`\[]?[a-z_]\w*', sql_low))
         has_un_distinct_count = bool(re.search(r'\bcount\s*\(\s*(?:\*|1|[a-z_][a-z0-9_.]*)\s*\)', sql_low)) and not bool(re.search(r'\bcount\s*\(\s*distinct\b', sql_low))
-        if has_join and has_un_distinct_count:
-            issues.append("Multi-table JOIN uses COUNT(*) without DISTINCT, risking Cartesian fan-out; use COUNT(DISTINCT <entity_pk>) or an IN/EXISTS subquery")
+        has_un_dedup_agg = bool(re.search(r'\b(?:sum|avg)\s*\(', sql_low)) and "with " not in sql_low and "distinct" not in sql_low
+        has_fanout_fk = False
+        if fk_cardinality and isinstance(fk_cardinality, dict):
+            sel_t_low = {t.lower() for t in (sample_context or {}).keys()}
+            for t1, fks in fk_cardinality.items():
+                for fk in (fks or []):
+                    if isinstance(fk, dict) and fk.get("fanout_risk") and t1.lower() in sel_t_low and str(fk.get("ref_table", "")).lower() in sel_t_low:
+                        has_fanout_fk = True
+                        break
+        if has_join and (has_un_distinct_count or (has_fanout_fk and has_un_dedup_agg)):
+            issues.append("Multi-table 1:N JOIN uses COUNT(*)/SUM/AVG without DISTINCT or deduplicated CTE, risking Cartesian fan-out; use COUNT(DISTINCT <entity_pk>) or IN/EXISTS/CTE")
             failure_type = failure_type or "logic_error"
         max_table_rows = max(
             (int(tctx.get("_row_count") or 0) for tctx in (sample_context or {}).values() if isinstance(tctx, dict)),
@@ -3160,7 +3494,18 @@ def _verifier_ontology_rule_auditor(
             "detail": "SQL adheres to all applicable certified KPI & SQLite rules.",
         }
     elif mode == "unanswerable":
-        q_tokens = {w for w in re.findall(r"[a-z0-9]{3,}", q_low) if w not in {"what", "which", "how", "many", "the", "and", "for", "with", "from", "all", "are", "was"}}
+        if ont_matches and (ont_matches.get("ranked_tables") or ont_matches.get("matched_columns")):
+            m_tbls = ont_matches.get("ranked_tables", [])[:4]
+            m_cols_preview = [f"{t}.{c}" for t in m_tbls for c in ont_matches.get("matched_columns", {}).get(t, [])[:3]]
+            return {
+                "agent": "Ontology Rule Auditor",
+                "model": "deterministic-rules",
+                "status": "WARN",
+                "score": 25,
+                "failure_type": "false_no_data",
+                "detail": f"False unanswerable refusal: Ontology matched tables {m_tbls} / columns {m_cols_preview[:6]}.",
+            }
+        q_tokens = set(_ont_tokenize(question))
         candidate_cols = []
         for tname, tctx in (sample_context or {}).items():
             if not isinstance(tctx, dict):
@@ -3381,6 +3726,8 @@ def _run_verifier_swarm(
     chat_context: str = "",
     skip_logic_critic: bool = False,
     prev_logic_result: dict = None,
+    ont_matches: dict = None,
+    fk_cardinality: dict = None,
 ) -> tuple[dict, str, dict]:
     """Run 3 specialist verifier agents in parallel using exact target_model."""
     verifier_model = resolve_model_choice(target_model)
@@ -3390,6 +3737,7 @@ def _run_verifier_swarm(
         f1 = pool.submit(
             _verifier_ontology_rule_auditor,
             question, mode, sql, final_answer, kg_node_ids, kg_facts, entities, selected_rules, sample_context, res_df, table_cols_map,
+            ont_matches, fk_cardinality,
         )
         f2 = pool.submit(
             _verifier_data_grounding,
@@ -3583,11 +3931,17 @@ def _run_router_step(
     advisor_feedback: str = None,
     chat_context: str = "",
     join_hints_text: str = "",
+    ont_matches: dict = None,
 ) -> tuple[list[str], list[str], str, str, dict]:
     """Step 1 Generator: Select relevant tables, rules, and mode."""
     zero_usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
     if len(all_tables_by_id) <= 3 and not advisor_feedback:
         return list(all_tables_by_id.keys()), list(all_rules_by_id.keys())[:4], "sql", None, dict(zero_usage)
+
+    # Sort catalog_tables so deterministic Ontology-matched tables appear first (preventing [:11000] truncation)
+    ranked_ont = (ont_matches or {}).get("ranked_tables", [])
+    rank_pos = {t: i for i, t in enumerate(ranked_ont)}
+    sorted_catalog = sorted(catalog_tables, key=lambda item: rank_pos.get(item.get("table"), 999))
 
     step1_sys = (
         "You are an Ontology Router. Given a compact JSON catalog of tables (with column full_forms, meanings, and synonyms) "
@@ -3600,11 +3954,17 @@ def _run_router_step(
     fb_block = f"\n\n--- ORCHESTRATOR ADVISOR FEEDBACK ---\n{advisor_feedback}" if advisor_feedback else ""
     ctx_block = f"\n\n--- CONVERSATION HISTORY (PRIOR CONVERSATION CONTEXT) ---\n{chat_context[:1200]}" if chat_context else ""
     jh_block = f"\n\n--- JOIN PATHS ---\n{join_hints_text[:900]}" if join_hints_text else ""
+    ont_hint = ""
+    if ranked_ont:
+        m_cols = (ont_matches or {}).get("matched_columns", {})
+        ont_hint = "\n\n--- ONTOLOGY MATCH HINTS ---\n" + json.dumps(
+            {t: m_cols.get(t, [])[:6] for t in ranked_ont[:5]}
+        )
     step1_usr = (
         f"Question: {question}\n"
         f"Entities detected: {entities}\n"
-        f"Tables: {json.dumps(catalog_tables)[:11000]}\n"
-        f"Rules: {json.dumps(catalog_rules)[:3000]}{jh_block}{ctx_block}{fb_block}"
+        f"Tables: {json.dumps(sorted_catalog)[:11000]}\n"
+        f"Rules: {json.dumps(catalog_rules)[:3000]}{ont_hint}{jh_block}{ctx_block}{fb_block}"
     )
     sel_usage = dict(zero_usage)
     selected_tables = []
@@ -3623,7 +3983,13 @@ def _run_router_step(
         pass
 
     if not selected_tables:
-        selected_tables = [item["id"] for item in vec_ontology if item["kind"] == "table"][:3]
+        selected_tables = list(ranked_ont[:4]) if ranked_ont else [item["id"] for item in vec_ontology if item["kind"] == "table"][:3]
+    if prelim_mode == "unanswerable" and ranked_ont and (ont_matches or {}).get("table_scores", {}).get(ranked_ont[0], 0) >= 4.0:
+        for t in ranked_ont[:3]:
+            if t not in selected_tables:
+                selected_tables.append(t)
+        prelim_mode = "sql"
+        unanswerable_reason = None
     if prelim_mode == "unanswerable" and selected_tables and len(all_tables_by_id) <= 3:
         prelim_mode = "sql"
         unanswerable_reason = None
@@ -3640,14 +4006,16 @@ def _run_pruner_step(
     target_model: str,
     advisor_feedback: str = None,
     join_hints: dict = None,
+    ont_matches: dict = None,
 ) -> tuple[dict[str, list[str]], dict]:
-    """Step 2 Generator: Prune columns per selected table when total cols > 25, pinning FK join keys."""
+    """Step 2 Generator: Prune columns per selected table when total cols > 25, pinning FK join & ontology-matched cols."""
     zero_usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
     total_selected_cols = sum(len(table_cols_map.get(t, [])) for t in selected_tables)
     selected_cols_map = {t: list(table_cols_map.get(t, [])) for t in selected_tables}
     col_usage = dict(zero_usage)
     pinned_map = (join_hints or {}).get("pinned_cols", {}) if isinstance(join_hints, dict) else {}
     jh_text = (join_hints or {}).get("text", "") if isinstance(join_hints, dict) else ""
+    ont_matched_cols = (ont_matches or {}).get("matched_columns", {}) if isinstance(ont_matches, dict) else {}
 
     if (total_selected_cols > 25 or advisor_feedback) and prelim_mode == "sql":
         step2_sys = (
@@ -3674,7 +4042,8 @@ def _run_pruner_step(
                             if c.lower() == "id" or c.lower().endswith("id") or c.lower().endswith("name")
                         ]
                         fk_pins = [c for c in all_t_cols if c in pinned_map.get(t, set())]
-                        selected_cols_map[t] = list(dict.fromkeys(cand + fk_pins + key_cols))
+                        ont_pins = [c for c in all_t_cols if c in ont_matched_cols.get(t, [])]
+                        selected_cols_map[t] = list(dict.fromkeys(cand + fk_pins + ont_pins + key_cols))
         except Exception:
             pass
     return selected_cols_map, col_usage
@@ -3710,6 +4079,7 @@ def _run_sql_kg_generator(
         "If a question asks how something distorts a metric, include both the active-only and all-flights metrics in the SQL.\n"
         "Apply ALL date/time/category filters mentioned in the question using the exact format shown in the sample rows & `_column_profile`. "
         "For organization/entity/category name filters where exact spelling is not shown in `top_values`, prefer `LOWER(col) LIKE '%keyword%'` over exact `=`/`IN (...)`. "
+        "For WHERE/flag/status filters, use the exact literal values and types (e.g., 1 vs 'Y' vs 'ACTIVE') shown in `_live_filter_values`. "
         "For multi-table JOINs, use ONLY exact table.column pairs from VERIFIED FK JOIN_HINTS and _column_profile; never invent foreign key columns not present in that table.\n"
         "DATA HYGIENE RULES: "
         "(1) Map user concepts to exact original SQLite column names using each column's 'full_form' and 'meaning' in '_column_profile'. "
@@ -3863,8 +4233,10 @@ def _orchestrator_diagnose(
     target_model: str,
     col_sem_by_table: dict = None,
     sample_context: dict = None,
+    records: list = None,
+    ontology_matches: dict = None,
 ) -> tuple[dict, dict]:
-    """Orchestrator/Advisor: Fast-path accept if VERIFIED >= 85; 0-token SQL error fast-path; else diagnose."""
+    """Orchestrator/Advisor: Fast-path accept if VERIFIED >= 85; 0-token SQL/false-refusal fast-paths; else diagnose."""
     zero_usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
     if verification.get("overall_status") == "VERIFIED" and verification.get("accuracy_score", 0) >= 85 and not error:
         return {"action": "accept", "target_agent": None, "diagnosis": "All discriminators passed.", "feedback": ""}, zero_usage
@@ -3888,6 +4260,49 @@ def _orchestrator_diagnose(
             "diagnosis": "SQL referenced an invalid column.",
             "feedback": f"Fix SQL column error: {joined_err[:400]}. Allowed columns: {json.dumps(allowed_sel)[:600]}",
         }, zero_usage
+
+    # Zero-token deterministic false-refusal recovery gate (#249)
+    is_false_refusal = (mode == "unanswerable") or ("false_no_data" in (verification.get("failure_types") or []))
+    if is_false_refusal:
+        matches = ontology_matches or _ontology_match_tables_and_cols(
+            question, records or [], col_sem_by_table or {}, all_tables_catalog
+        )
+        m_tables = matches.get("ranked_tables", [])
+        m_cols = {t: matches.get("matched_columns", {}).get(t, []) for t in m_tables if matches.get("matched_columns", {}).get(t)}
+        if m_tables:
+            missing_tables = [t for t in m_tables if t not in selected_tables]
+            if missing_tables or not selected_tables:
+                return {
+                    "action": "rectify",
+                    "target_agent": "router",
+                    "force_mode": "sql",
+                    "force_tables": list(dict.fromkeys(list(selected_tables) + m_tables))[:6],
+                    "force_cols": m_cols,
+                    "diagnosis": f"False 'unanswerable' refusal: Ontology matched {m_tables}.",
+                    "feedback": f"FORCE_MODE=sql. Include ontology-matched tables {m_tables} and columns {m_cols}; do NOT return 'unanswerable'.",
+                }, zero_usage
+            missing_cols = {
+                t: [c for c in cols if c not in selected_cols_map.get(t, [])]
+                for t, cols in m_cols.items()
+            }
+            missing_cols = {t: cs for t, cs in missing_cols.items() if cs}
+            if missing_cols:
+                return {
+                    "action": "rectify",
+                    "target_agent": "pruner",
+                    "force_mode": "sql",
+                    "force_cols": m_cols,
+                    "diagnosis": f"False refusal: matched columns {missing_cols} were pruned.",
+                    "feedback": f"FORCE_MODE=sql. Include matched columns {missing_cols} and write a SELECT query.",
+                }, zero_usage
+            return {
+                "action": "rectify",
+                "target_agent": "sql_gen",
+                "force_mode": "sql",
+                "force_cols": m_cols,
+                "diagnosis": "False 'unanswerable' refusal despite matched tables/columns.",
+                "feedback": f"FORCE_MODE=sql. Answer using a valid SQLite SELECT query over tables {selected_tables} and columns {m_cols}.",
+            }, zero_usage
 
     resolved_model = resolve_model_choice(target_model)
     is_api = resolved_model.startswith(("anthropic:", "openai:"))
@@ -4488,18 +4903,29 @@ def ask(
     catalog_rules = [{"id": rid, "label": rec[2], "rule": rec[3]} for rid, rec in all_rules_by_id.items()]
 
     # ---- ROUND 0: Initial Generator Cascade ----
-    global_join_hints = _build_fk_join_hints(table_cols_map, G=G)
+    ont_matches = _ontology_match_tables_and_cols(question, records, col_sem_by_table, table_cols_map)
+    fk_cardinality = G.graph.get("foreign_keys", {}) if G is not None else {}
+    global_join_hints = _build_fk_join_hints(table_cols_map, G=G, dfs=dfs)
     selected_tables, selected_rules, prelim_mode, unanswerable_reason, sel_usage = _run_router_step(
         question, entities, catalog_tables, catalog_rules, all_tables_by_id, all_rules_by_id, vec_ontology, target_model,
-        chat_context=chat_context, join_hints_text=global_join_hints["text"],
+        chat_context=chat_context, join_hints_text=global_join_hints["text"], ont_matches=ont_matches,
     )
-    sel_join_hints = _build_fk_join_hints(table_cols_map, G=G, selected_tables=selected_tables)
+    sel_join_hints = _build_fk_join_hints(table_cols_map, G=G, selected_tables=selected_tables, dfs=dfs)
+    if sel_join_hints.get("bridge_tables"):
+        selected_tables = list(dict.fromkeys(selected_tables + sel_join_hints["bridge_tables"]))
+        sel_join_hints = _build_fk_join_hints(table_cols_map, G=G, selected_tables=selected_tables, dfs=dfs)
     selected_cols_map, col_usage = _run_pruner_step(
-        question, selected_tables, table_cols_map, prelim_mode, target_model, join_hints=sel_join_hints,
+        question, selected_tables, table_cols_map, prelim_mode, target_model, join_hints=sel_join_hints, ont_matches=ont_matches,
     )
     sample_context = _get_table_columns_and_samples(
         selected_tables, selected_cols_map, dfs=dfs, db_path=db_path, column_semantics=col_sem_by_table
     )
+    probed_vals = _live_probe_filter_columns(
+        question, selected_tables, selected_cols_map, dfs=dfs, db_path=db_path, col_sem_by_table=col_sem_by_table
+    )
+    for t_p, p_dict in probed_vals.items():
+        if t_p in sample_context and isinstance(sample_context[t_p], dict):
+            sample_context[t_p]["_live_filter_values"] = p_dict
     ontology_slice = [
         {"id": tid, "kind": "table", "label": all_tables_by_id[tid][2], "content": all_tables_by_id[tid][3]}
         for tid in selected_tables
@@ -4508,6 +4934,8 @@ def ask(
         for rid in selected_rules
     ]
     selected_rules_text = "\n".join(all_rules_by_id[r][3] for r in selected_rules) if selected_rules else "None"
+    if sel_join_hints.get("cardinality_rules"):
+        selected_rules_text = (selected_rules_text + "\n" + "\n".join(sel_join_hints["cardinality_rules"])).strip()
     notes_text = "\n".join(item["content"] for item in notes_slice) if notes_slice else "None"
 
     plan, res_df, err_str, gen_usage = _run_sql_kg_generator(
@@ -4558,6 +4986,8 @@ def ask(
         all_table_names=all_table_names,
         table_cols_map=table_cols_map,
         chat_context=chat_context,
+        ont_matches=ont_matches,
+        fk_cardinality=fk_cardinality,
     )
 
     total_selected_cols = sum(len(table_cols_map.get(t, [])) for t in selected_tables)
@@ -4616,6 +5046,7 @@ def ask(
             question, plan.get("mode") or "", selected_tables, selected_cols_map, table_cols_map,
             plan.get("sql") or "", res_df, err_str, verified_answer, verification, gan_round, orch_history,
             target_model, col_sem_by_table=col_sem_by_table, sample_context=sample_context,
+            records=records, ontology_matches=ont_matches,
         )
         orchestrator_usage = _sum_usage(orchestrator_usage, o_u)
         if diag["action"] == "accept" or not diag.get("feedback"):
@@ -4623,15 +5054,27 @@ def ask(
 
         t_agent = diag["target_agent"]
         fb = diag["feedback"]
+        if diag.get("force_mode") == "sql":
+            prelim_mode = "sql"
+            unanswerable_reason = None
         orch_history.append({"round": gan_round, "target_agent": t_agent, "diagnosis": diag["diagnosis"]})
 
         if t_agent == "router":
             selected_tables, selected_rules, prelim_mode, unanswerable_reason, u_r = _run_router_step(
                 question, entities, catalog_tables, catalog_rules, all_tables_by_id, all_rules_by_id,
-                vec_ontology, target_model, advisor_feedback=fb, chat_context=chat_context, join_hints_text=global_join_hints["text"],
+                vec_ontology, target_model, advisor_feedback=fb, chat_context=chat_context,
+                join_hints_text=global_join_hints["text"], ont_matches=ont_matches,
             )
             sel_usage = _sum_usage(sel_usage, u_r)
-            sel_join_hints = _build_fk_join_hints(table_cols_map, G=G, selected_tables=selected_tables)
+            if diag.get("force_tables"):
+                selected_tables = list(dict.fromkeys(list(selected_tables) + list(diag["force_tables"])))[:8]
+            if diag.get("force_mode") == "sql":
+                prelim_mode = "sql"
+                unanswerable_reason = None
+            sel_join_hints = _build_fk_join_hints(table_cols_map, G=G, selected_tables=selected_tables, dfs=dfs)
+            if sel_join_hints.get("bridge_tables"):
+                selected_tables = list(dict.fromkeys(selected_tables + sel_join_hints["bridge_tables"]))
+                sel_join_hints = _build_fk_join_hints(table_cols_map, G=G, selected_tables=selected_tables, dfs=dfs)
             ontology_slice = [
                 {"id": tid, "kind": "table", "label": all_tables_by_id[tid][2], "content": all_tables_by_id[tid][3]}
                 for tid in selected_tables
@@ -4640,15 +5083,28 @@ def ask(
                 for rid in selected_rules
             ]
             selected_rules_text = "\n".join(all_rules_by_id[r][3] for r in selected_rules) if selected_rules else "None"
+            if sel_join_hints.get("cardinality_rules"):
+                selected_rules_text = (selected_rules_text + "\n" + "\n".join(sel_join_hints["cardinality_rules"])).strip()
 
         if t_agent in ("router", "pruner"):
             selected_cols_map, u_p = _run_pruner_step(
-                question, selected_tables, table_cols_map, prelim_mode, target_model, advisor_feedback=fb, join_hints=sel_join_hints,
+                question, selected_tables, table_cols_map, prelim_mode, target_model,
+                advisor_feedback=fb, join_hints=sel_join_hints, ont_matches=ont_matches,
             )
             col_usage = _sum_usage(col_usage, u_p)
+            if isinstance(diag.get("force_cols"), dict):
+                for ft, fcs in diag["force_cols"].items():
+                    if ft in selected_cols_map:
+                        selected_cols_map[ft] = list(dict.fromkeys(list(selected_cols_map[ft]) + list(fcs)))
             sample_context = _get_table_columns_and_samples(
                 selected_tables, selected_cols_map, dfs=dfs, db_path=db_path, column_semantics=col_sem_by_table
             )
+            probed_vals = _live_probe_filter_columns(
+                question, selected_tables, selected_cols_map, dfs=dfs, db_path=db_path, col_sem_by_table=col_sem_by_table
+            )
+            for t_p, p_dict in probed_vals.items():
+                if t_p in sample_context and isinstance(sample_context[t_p], dict):
+                    sample_context[t_p]["_live_filter_values"] = p_dict
 
         if t_agent in ("router", "pruner", "sql_gen"):
             plan, res_df, err_str, u_g = _run_sql_kg_generator(
@@ -4693,6 +5149,8 @@ def ask(
             chat_context=chat_context,
             skip_logic_critic=(t_agent == "answer_synth"),
             prev_logic_result=prev_logic,
+            ont_matches=ont_matches,
+            fk_cardinality=fk_cardinality,
         )
         verifier_usage = _sum_usage(verifier_usage, u_v)
 
@@ -4763,6 +5221,13 @@ def ask(
             "orchestrator_advisor": orchestrator_usage,
             "followup_generation": followup_usage,
             "follow_up_questions": followup_usage,
+            "deterministic_planners": {
+                "ontology_matcher": 0,
+                "kg_join_planner": 0,
+                "live_probe": 0,
+                "false_refusal_gate": 0,
+                "total_tokens": 0,
+            },
             "total": total_usage,
         },
     }
