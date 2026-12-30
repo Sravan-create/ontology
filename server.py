@@ -1,9 +1,11 @@
 import os
 import re
 import math
+import time
 import json
 import queue
 import shutil
+import sqlite3
 import threading
 import importlib.util
 from typing import Optional
@@ -32,12 +34,14 @@ app = FastAPI(title="Flight Ops Ontology & Knowledge Graph Studio")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 # In-memory application state
+STATE_LOCK = threading.RLock()
 STATE = {
     "excel_path": engine.DEFAULT_EXCEL_PATH,
     "source_paths": [engine.DEFAULT_EXCEL_PATH],
     "pending_upload_paths": [],
     "pending_model_choice": None,
     "live_db": None,
+    "ontology_undo_stack": [],
     "dfs": None,
     "records": None,
     "vectors": None,
@@ -75,6 +79,7 @@ def _refresh_state(
     STATE["excel_path"] = paths[0]
     STATE["source_paths"] = paths
     STATE["live_db"] = None
+    STATE["ontology_undo_stack"] = []
     STATE["dfs"] = dfs
     STATE["records"] = records
     STATE["vectors"] = vectors
@@ -120,6 +125,11 @@ def startup_event():
 class AskRequest(BaseModel):
     question: str
     model: Optional[str] = None
+    session_id: Optional[str] = "default"
+
+
+class ChatResetRequest(BaseModel):
+    session_id: Optional[str] = "default"
 
 
 class ModelRequest(BaseModel):
@@ -129,6 +139,18 @@ class ModelRequest(BaseModel):
 class UpdateRequest(BaseModel):
     excel_path: Optional[str] = None
     model_choice: Optional[str] = None
+    async_mode: Optional[bool] = False
+
+
+UPDATE_JOB_LOCK = threading.Lock()
+UPDATE_JOB: dict = {
+    "status": "idle",
+    "job_id": None,
+    "stage": "",
+    "started_at": None,
+    "result": None,
+    "error": None,
+}
 
 
 def _state_payload():
@@ -156,6 +178,7 @@ def _state_payload():
         ),
         "kg_nodes": int(G.number_of_nodes()) if G is not None else 0,
         "kg_edges": int(G.number_of_edges()) if G is not None else 0,
+        "low_confidence_count": engine.get_ontology_descriptions(dfs, STATE.get("custom_ontology"))["low_confidence_count"],
         "sample_questions": STATE["sample_questions"],
         "active_mcp_connections": list(mcp_db._load_saved_connections().keys()),
     }
@@ -272,15 +295,76 @@ def ask_question(req: AskRequest):
     if not q:
         raise HTTPException(status_code=400, detail="Question cannot be empty.")
 
-    target_model = req.model.strip() if req.model else None
-    if target_model and target_model not in engine.ALLOWED_MODELS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unsupported model '{target_model}'. Allowed: {list(engine.ALLOWED_MODELS)}",
-        )
+    target_model = None
+    if req.model and req.model.strip():
+        try:
+            target_model = engine.resolve_model_choice(req.model)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    with STATE_LOCK:
+        if STATE.get("pending_upload_paths"):
+            raise HTTPException(
+                status_code=409,
+                detail="Uploaded file(s) are pending. Please wait for 'Update Ontology & KG' to finish before asking.",
+            )
+        records_snap = STATE["records"]
+        vectors_snap = STATE["vectors"]
+        G_snap = STATE["G"]
+        dfs_snap = STATE["dfs"]
+        excel_src = str(STATE.get("excel_path") or "")
+
+    sid = (req.session_id or "default").strip() or "default"
+    chat_context, _, _ = engine.get_compact_chat_context(sid, db_path=engine.DB_PATH)
 
     excel_src = str(STATE.get("excel_path") or "")
     is_db_source = excel_src.startswith("mcp://")
+    is_ontology_undo = bool(
+        STATE.get("ontology_undo_stack")
+        and re.search(
+            r"\b(remake\s+it(?:\s+back)?|make\s+(?:that|it)\s+back|undo|revert|change\s+(?:that|it)\s+back|restore\s+it|roll\s*back|back\s+to\s+original)\b",
+            q,
+            re.I,
+        )
+    )
+    if is_ontology_undo:
+        prev_records, prev_custom_ont = STATE["ontology_undo_stack"].pop()
+        STATE["records"] = prev_records
+        STATE["custom_ontology"] = prev_custom_ont
+        STATE["vectors"] = engine.embed_texts([r[3] for r in prev_records])
+        undo_msg = "Reverted the previous ontology change (restored previous column names/descriptions; database untouched)."
+        undo_steps = [{"step": "Ontology Undo", "detail": "Restored previous ontology snapshot from undo stack."}]
+        turn_meta = engine.save_chat_turn_and_maybe_summarize(
+            session_id=sid,
+            active_file=os.path.basename(excel_src) if excel_src else "",
+            question=q,
+            answer=undo_msg,
+            agentic_details={"mode": "kg", "model": target_model or engine.LLM_MODEL, "agent_steps": undo_steps},
+            target_model=target_model or engine.LLM_MODEL,
+            db_path=engine.DB_PATH,
+        )
+        return {
+            "question": q,
+            "mode": "kg",
+            "model": target_model or engine.LLM_MODEL,
+            "source_type": "db" if is_db_source else "file",
+            "sql": None,
+            "columns": [],
+            "rows": [],
+            "answer": undo_msg,
+            "final_answer": undo_msg,
+            "agent_steps": undo_steps,
+            "verification": None,
+            "error": None,
+            "ontologyUpdated": True,
+            "ontologyOnly": True,
+            "session_id": sid,
+            "turn_index": turn_meta["turn_index"],
+            "state": _state_payload(),
+            "ontology": engine.export_ontology_graph(STATE["dfs"] or {}, custom_ontology=STATE.get("custom_ontology")),
+            "kg": None,
+        }
+
     is_ontology_edit = bool(
         re.search(r"\b(ontology|data\s*sheet|datasheet|description|alias|meaning)\b", q, re.I)
         and re.search(r"\b(rename|update|change|set|add|edit|modify|describe)\b", q, re.I)
@@ -389,6 +473,12 @@ def ask_question(req: AskRequest):
                     break
 
             if updated_flag:
+                STATE.setdefault("ontology_undo_stack", []).append(
+                    (
+                        list(STATE["records"]),
+                        [dict(x) for x in (STATE.get("custom_ontology") or [])],
+                    )
+                )
                 STATE["records"] = records
                 if STATE.get("custom_ontology") is None:
                     STATE["custom_ontology"] = []
@@ -414,23 +504,36 @@ def ask_question(req: AskRequest):
                 if updated_flag
                 else f"Could not find table '{target_tbl}' in the current ontology."
             )
+            ont_steps = [
+                {"step": "Ontology-Only Update", "detail": f"Updated ontology card for '{target_tbl}' without modifying the database."},
+            ]
+            ont_model = edit_usage.get("model") or target_model or engine.LLM_MODEL
+            turn_meta = engine.save_chat_turn_and_maybe_summarize(
+                session_id=sid,
+                active_file=os.path.basename(excel_src) if excel_src else "",
+                question=q,
+                answer=summary_msg,
+                agentic_details={"mode": "kg", "model": ont_model, "agent_steps": ont_steps},
+                target_model=ont_model,
+                db_path=engine.DB_PATH,
+            )
             return {
                 "question": q,
                 "mode": "kg",
-                "model": edit_usage.get("model") or target_model or engine.LLM_MODEL,
+                "model": ont_model,
                 "source_type": "db" if is_db_source else "file",
                 "sql": None,
                 "columns": [],
                 "rows": [],
                 "answer": summary_msg,
                 "final_answer": summary_msg,
-                "agent_steps": [
-                    {"step": "Ontology-Only Update", "detail": f"Updated ontology card for '{target_tbl}' without modifying the database."},
-                ],
+                "agent_steps": ont_steps,
                 "verification": None,
                 "error": None,
                 "ontologyUpdated": updated_flag,
                 "ontologyOnly": True,
+                "session_id": sid,
+                "turn_index": turn_meta["turn_index"],
                 "state": _state_payload() if updated_flag else None,
                 "ontology": engine.export_ontology_graph(STATE["dfs"] or {}, custom_ontology=STATE.get("custom_ontology")) if updated_flag else None,
                 "kg": None,
@@ -497,9 +600,9 @@ def ask_question(req: AskRequest):
     try:
         res = engine.ask(
             q,
-            STATE["records"],
-            STATE["vectors"],
-            STATE["G"],
+            records_snap,
+            vectors_snap,
+            G_snap,
             db_path=engine.DB_PATH,
             verbose=False,
             model=target_model,
@@ -519,7 +622,6 @@ def ask_question(req: AskRequest):
         columns = [str(c) for c in df.columns]
         rows = _serialize_df_rows(df)
 
-    excel_src = str(STATE.get("excel_path") or "")
     is_db_source = excel_src.startswith("mcp://")
     db_engine = None
     if is_db_source:
@@ -527,7 +629,7 @@ def ask_question(req: AskRequest):
         saved_conn = mcp_db._load_saved_connections().get(integ_id, {})
         db_engine = saved_conn.get("engine") or "postgresql"
 
-    return {
+    payload = {
         "question": res["question"],
         "mode": res["mode"],
         "model": res.get("model", engine.LLM_MODEL),
@@ -540,6 +642,7 @@ def ask_question(req: AskRequest):
         "final_answer": res.get("final_answer", ""),
         "agent_steps": res.get("agent_steps", []),
         "verification": res.get("verification"),
+        "followup_questions": res.get("followup_questions", []),
         "token_usage": res.get("token_usage"),
         "sample_context": res.get("sample_context", {}),
         "error": res.get("error"),
@@ -550,10 +653,117 @@ def ask_question(req: AskRequest):
         "highlighted_nodes": res.get("highlighted_nodes", []),
     }
 
+    turn_meta = engine.save_chat_turn_and_maybe_summarize(
+        session_id=sid,
+        active_file=os.path.basename(excel_src) if excel_src else "",
+        question=q,
+        answer=payload["final_answer"],
+        agentic_details={
+            "mode": payload["mode"],
+            "model": payload["model"],
+            "sql": payload["sql"],
+            "columns": payload["columns"],
+            "rows": payload["rows"],
+            "agent_steps": payload["agent_steps"],
+            "verification": payload["verification"],
+            "token_usage": payload["token_usage"],
+            "sample_context": payload["sample_context"],
+            "retrieved_ontology": payload["retrieved_ontology"],
+            "relevant_ontology_ids": payload["relevant_ontology_ids"],
+            "retrieved_notes": payload["retrieved_notes"],
+            "kg_facts": payload["kg_facts"],
+            "highlighted_nodes": payload["highlighted_nodes"],
+        },
+        target_model=payload["model"],
+        db_path=engine.DB_PATH,
+    )
+    payload["session_id"] = sid
+    payload["turn_index"] = turn_meta["turn_index"]
+    payload["summarized"] = turn_meta["summarized"]
+    return payload
+
+
+@app.get("/api/chat/history")
+def api_chat_history(session_id: str = "default"):
+    return engine.get_chat_history(session_id, db_path=engine.DB_PATH)
+
+
+@app.post("/api/chat/reset")
+def api_chat_reset(req: Optional[ChatResetRequest] = None):
+    sid = (req.session_id if req and req.session_id else "default").strip() or "default"
+    engine.reset_chat_session(sid, db_path=engine.DB_PATH)
+    return {"status": "reset", "session_id": sid}
+
 
 @app.get("/api/graph/ontology")
 def get_ontology_graph():
-    return engine.export_ontology_graph(STATE["dfs"] or {}, custom_ontology=STATE.get("custom_ontology"))
+    return engine.export_ontology_graph(
+        STATE["dfs"] or {},
+        custom_ontology=STATE.get("custom_ontology"),
+        G=STATE.get("G"),
+    )
+
+
+class DescriptionUpdateItem(BaseModel):
+    table: str
+    column: str
+    full_form: Optional[str] = None
+    meaning: Optional[str] = None
+    description: Optional[str] = None
+
+
+class DescriptionUpdateRequest(BaseModel):
+    updates: list[DescriptionUpdateItem]
+
+
+@app.get("/api/ontology/descriptions")
+def get_descriptions():
+    return engine.get_ontology_descriptions(STATE["dfs"] or {}, STATE.get("custom_ontology"))
+
+
+@app.post("/api/ontology/descriptions")
+def update_descriptions(req: DescriptionUpdateRequest):
+    dfs = STATE["dfs"] or {}
+    for u in req.updates:
+        if u.table not in dfs:
+            raise HTTPException(status_code=404, detail=f"Table '{u.table}' not found.")
+        if u.column not in dfs[u.table].columns:
+            raise HTTPException(status_code=400, detail=f"Column '{u.column}' not found in '{u.table}'.")
+
+    custom_ont, records, vectors, updated_count = engine.apply_ontology_description_updates(
+        [u.model_dump() if hasattr(u, "model_dump") else u.dict() for u in req.updates],
+        dfs,
+        STATE.get("custom_ontology"),
+        STATE.get("G"),
+        STATE.get("records"),
+        STATE.get("vectors"),
+        llm_model=engine.LLM_MODEL,
+    )
+    STATE["custom_ontology"] = custom_ont
+    STATE["records"] = records
+    STATE["vectors"] = vectors
+
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "source_paths": STATE.get("source_paths") or [STATE["excel_path"]],
+                    "sample_questions": STATE.get("sample_questions") or [],
+                    "custom_ontology": custom_ont,
+                },
+                f,
+                indent=2,
+            )
+    except Exception:
+        pass
+
+    desc_payload = engine.get_ontology_descriptions(dfs, custom_ont)
+    return {
+        "status": "updated",
+        "updated_count": updated_count,
+        "low_confidence_count": desc_payload["low_confidence_count"],
+        "items": desc_payload["items"],
+    }
 
 
 @app.get("/api/graph/kg")
@@ -609,6 +819,12 @@ async def upload_excel(
     }
 
 
+@app.get("/api/update/status")
+def get_update_status():
+    with UPDATE_JOB_LOCK:
+        return dict(UPDATE_JOB)
+
+
 @app.post("/api/update")
 def update_ontology_and_kg(req: Optional[UpdateRequest] = None):
     if req and req.excel_path:
@@ -626,21 +842,57 @@ def update_ontology_and_kg(req: Optional[UpdateRequest] = None):
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
-    try:
+    def _run_update_sync():
         ingestion_report = _refresh_state(target_paths, use_agents=True, model_choice=resolved_mc)
+        with STATE_LOCK:
+            STATE["pending_upload_paths"] = []
+            STATE["pending_model_choice"] = None
+            return {
+                "status": "updated",
+                "state": _state_payload(),
+                "ontology": engine.export_ontology_graph(
+                    STATE["dfs"], custom_ontology=STATE.get("custom_ontology"), G=STATE.get("G")
+                ),
+                "kg": engine.export_kg_graph(STATE["G"]),
+                "ingestion_report": ingestion_report,
+            }
+
+    if req and req.async_mode:
+        with UPDATE_JOB_LOCK:
+            if UPDATE_JOB.get("status") == "running":
+                return {"status": "running", "job_id": UPDATE_JOB.get("job_id")}
+            job_id = str(int(time.time() * 1000))
+            UPDATE_JOB.update({
+                "status": "running",
+                "job_id": job_id,
+                "stage": "Running Schema Profiler, Ontology Builder, KG Builder & 3 Parallel Description Sub-Agents...",
+                "started_at": time.time(),
+                "result": None,
+                "error": None,
+            })
+
+        def _bg_worker():
+            try:
+                payload = _run_update_sync()
+                with UPDATE_JOB_LOCK:
+                    UPDATE_JOB["status"] = "done"
+                    UPDATE_JOB["stage"] = "Completed"
+                    UPDATE_JOB["result"] = payload
+            except Exception as exc:
+                with UPDATE_JOB_LOCK:
+                    UPDATE_JOB["status"] = "error"
+                    UPDATE_JOB["stage"] = "Failed"
+                    UPDATE_JOB["error"] = str(exc)
+
+        threading.Thread(target=_bg_worker, daemon=True).start()
+        return {"status": "accepted", "job_id": job_id}
+
+    try:
+        return _run_update_sync()
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
-    STATE["pending_upload_paths"] = []
-    STATE["pending_model_choice"] = None
-    return {
-        "status": "updated",
-        "state": _state_payload(),
-        "ontology": engine.export_ontology_graph(STATE["dfs"], custom_ontology=STATE.get("custom_ontology")),
-        "kg": engine.export_kg_graph(STATE["G"]),
-        "ingestion_report": ingestion_report,
-    }
 
 
 class McpDbChatRequest(BaseModel):
