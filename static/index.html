@@ -3180,7 +3180,7 @@
       }
     });
 
-    el("newChatBtn").addEventListener("click", async () => {
+    async function resetActiveChat(statusMsg = "") {
       try {
         await fetch("/api/chat/reset", {
           method: "POST",
@@ -3188,9 +3188,16 @@
           body: JSON.stringify({ session_id: chatSessionId }),
         });
       } catch (_) {}
-      el("chatThread").replaceChildren();
-      el("askStatus").textContent = "New chat started.";
-      setTimeout(() => { el("askStatus").textContent = ""; }, 1800);
+      const thread = el("chatThread");
+      if (thread) thread.replaceChildren();
+      if (statusMsg) {
+        el("askStatus").textContent = statusMsg;
+        setTimeout(() => { el("askStatus").textContent = ""; }, 1800);
+      }
+    }
+
+    el("newChatBtn").addEventListener("click", async () => {
+      await resetActiveChat("New chat started.");
     });
 
     el("askForm").addEventListener("submit", async (e) => {
@@ -3574,6 +3581,7 @@
         graphData.ontology = data.ontology;
         graphData.kg = data.kg;
         applyState(data.state);
+        await resetActiveChat();
         shouldAutoFit = true;
         renderActiveGraph();
         renderIngestionReport(data.ingestion_report);
@@ -3898,6 +3906,7 @@
         const ontData = await readJsonSafe(res);
         if (!res.ok) throw new Error(ontData.detail || "Ontology build failed");
         applyOntologyUpdateFromDb(ontData);
+        await resetActiveChat();
         await loadAllData();
         if (ontData.ingestion_report) {
           renderIngestionReport(ontData.ingestion_report);
