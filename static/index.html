@@ -1023,11 +1023,23 @@
         </label>
         <span class="pill">KG: <strong id="statKG">-</strong></span>
         <span id="ingestTokenPill" class="pill" style="display:none;" title="Schema + Ontology + KG Build Tokens">Build Tokens: <strong id="statBuildTokens">-</strong></span>
+        <button id="checkDriftBtn" class="btn btn-sm" type="button" style="display:none;" title="Compare live DB schema against current ontology">Check Drift</button>
+        <button id="driftPill" class="btn btn-sm" type="button" style="display:none; background:#fef3c7; border-color:#f59e0b; color:#92400e;" title="Click to inspect drift and highlight tables in 3D">Schema Drift: 0</button>
+        <button id="syncOntologyBtn" class="btn btn-primary btn-sm" type="button" style="display:none;">Sync Ontology</button>
         <button id="openMcpDbModalBtn" class="btn btn-sm" type="button">MCP Database</button>
         <button id="openUploadModalBtn" class="btn btn-sm" type="button">Upload Workbook</button>
         <button id="toggleDeckBtn" class="btn btn-deck btn-sm" type="button">Ontology &amp; KG 3D</button>
       </div>
     </header>
+
+    <div id="driftBanner" style="display:none; padding:8px 22px; background:#fffbeb; border-bottom:1px solid #fcd34d; color:#78350f; font-size:12px; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
+      <div id="driftSummaryText" style="flex:1; min-width:240px;"></div>
+      <div style="display:flex; gap:8px; align-items:center;">
+        <button id="driftHighlightBtn" class="btn btn-sm" type="button" style="border-color:#f59e0b; color:#92400e;">Highlight in 3D</button>
+        <button id="driftBannerSyncBtn" class="btn btn-primary btn-sm" type="button">Sync Ontology</button>
+        <button id="driftDismissBtn" class="btn btn-sm" type="button">Hide</button>
+      </div>
+    </div>
 
     <div class="workspace">
       <!-- LEFT / MAIN WORKSPACE: ONLY QUESTION & RESPONSE -->
@@ -1714,7 +1726,10 @@
       }
     }
 
+    let inspectedNodeId = null;
+
     function showInspector(node) {
+      inspectedNodeId = node.id || null;
       el("inspTitle").textContent = `${node.label || node.id} (${node.type})`;
       const clean = {};
       for (const [k, v] of Object.entries(node)) {
@@ -1862,6 +1877,16 @@
       }
 
       el("statKG").textContent = `${state.kg_nodes} nodes · ${state.kg_edges} edges`;
+
+      const isMcpLive = String(state.file_name || "").startsWith("mcp://");
+      if (el("checkDriftBtn")) {
+        el("checkDriftBtn").style.display = isMcpLive ? "inline-flex" : "none";
+      }
+      if (!isMcpLive) {
+        clearDriftUi();
+      } else {
+        checkSchemaDrift(false);
+      }
 
       if (Array.isArray(state.active_mcp_connections) && mcpConnectedId && !state.active_mcp_connections.includes(mcpConnectedId)) {
         mcpConnectedId = null;
@@ -2645,6 +2670,11 @@
           if (data.state) applyState(data.state);
           shouldAutoFit = true;
           renderActiveGraph();
+          if (inspectedNodeId && el("nodeInspector") && el("nodeInspector").style.display === "block") {
+            const activeNodes = (activeView === "ontology" ? graphData.ontology?.nodes : graphData.kg?.nodes) || [];
+            const refreshed = activeNodes.find((n) => n.id === inspectedNodeId);
+            if (refreshed) showInspector(refreshed);
+          }
           if (activeView === "data" && activeTableName) loadDataSheet(activeTableName);
           if (data.ingestion_report) renderIngestionReport(data.ingestion_report);
         }
@@ -2784,6 +2814,147 @@
         performNodeSearch();
       }
     });
+
+    let lastDriftData = null;
+    let driftPollTimer = null;
+
+    function clearDriftUi() {
+      lastDriftData = null;
+      if (el("driftPill")) el("driftPill").style.display = "none";
+      if (el("syncOntologyBtn")) el("syncOntologyBtn").style.display = "none";
+      if (el("driftBanner")) el("driftBanner").style.display = "none";
+    }
+
+    function renderDriftUi(drift, openBanner = false) {
+      lastDriftData = drift;
+      const pill = el("driftPill");
+      const syncBtn = el("syncOntologyBtn");
+      const banner = el("driftBanner");
+      const txt = el("driftSummaryText");
+      if (!drift || !drift.connected || !drift.has_drift) {
+        if (pill) pill.style.display = "none";
+        if (syncBtn) syncBtn.style.display = "none";
+        if (banner) banner.style.display = "none";
+        return;
+      }
+      if (pill) {
+        pill.textContent = `Schema Drift: ${drift.total_changes} change(s)`;
+        pill.style.display = "inline-flex";
+      }
+      if (syncBtn) syncBtn.style.display = "inline-flex";
+      if (txt) {
+        const parts = [];
+        if (drift.added_tables && drift.added_tables.length) {
+          parts.push(`Inserted Table(s): ${drift.added_tables.join(", ")}`);
+        }
+        if (drift.dropped_tables && drift.dropped_tables.length) {
+          parts.push(`Dropped Table(s): ${drift.dropped_tables.join(", ")}`);
+        }
+        const modEntries = Object.entries(drift.modified_tables || {});
+        for (const [tbl, ch] of modEntries) {
+          const colParts = [];
+          if (ch.added_columns && ch.added_columns.length) colParts.push(`Inserted cols: ${ch.added_columns.join(", ")}`);
+          if (ch.dropped_columns && ch.dropped_columns.length) colParts.push(`Dropped cols: ${ch.dropped_columns.join(", ")}`);
+          parts.push(`Updated Table ${tbl} (${colParts.join("; ")})`);
+        }
+        const dataEntries = Object.entries(drift.data_changes || {});
+        for (const [tbl, dc] of dataEntries) {
+          const dParts = [];
+          if (dc.inserted) dParts.push(`Inserted: ${dc.inserted}`);
+          if (dc.updated) dParts.push(`Updated: ${dc.updated}`);
+          if (dc.deleted) dParts.push(`Deleted: ${dc.deleted}`);
+          if (dParts.length) parts.push(`Data Updated in ${tbl} (${dParts.join(", ")})`);
+        }
+        txt.textContent = `Live DB Drift Detected — ${parts.join(" | ")}`;
+      }
+      if (banner && openBanner) {
+        banner.style.display = "flex";
+      }
+    }
+
+    async function checkSchemaDrift(showStatus = false) {
+      try {
+        const res = await fetch("/api/mcp/db/drift");
+        const drift = await readJsonSafe(res);
+        if (!res.ok) return;
+        renderDriftUi(drift, showStatus && drift.has_drift);
+        if (showStatus && el("askStatus")) {
+          el("askStatus").textContent = drift.has_drift
+            ? `Schema drift detected (${drift.total_changes} change(s)).`
+            : "No schema drift — ontology matches live DB.";
+        }
+      } catch (_) {}
+    }
+
+    async function syncOntologyWithLiveDb() {
+      const syncBtn = el("syncOntologyBtn");
+      const bSyncBtn = el("driftBannerSyncBtn");
+      if (syncBtn) syncBtn.disabled = true;
+      if (bSyncBtn) bSyncBtn.disabled = true;
+      if (el("askStatus")) el("askStatus").textContent = "Syncing ontology with live database...";
+      try {
+        const buildModel = el("mcpBuildModelSelect")
+          ? el("mcpBuildModelSelect").value
+          : (el("modelSelect") ? el("modelSelect").value : null);
+        const res = await fetch("/api/mcp/db/sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model_choice: buildModel }),
+        });
+        const data = await readJsonSafe(res);
+        if (!res.ok) throw new Error(data.detail || "Sync failed");
+        applyOntologyUpdateFromDb(data);
+        await loadAllData();
+        if (data.ingestion_report) renderIngestionReport(data.ingestion_report);
+        clearDriftUi();
+        if (el("askStatus")) {
+          el("askStatus").textContent = `Ontology synced with live DB (${data.kg_nodes ?? 0} KG nodes).`;
+        }
+      } catch (err) {
+        if (el("askStatus")) el("askStatus").textContent = `Sync error: ${err.message}`;
+      } finally {
+        if (syncBtn) syncBtn.disabled = false;
+        if (bSyncBtn) bSyncBtn.disabled = false;
+      }
+    }
+
+    if (el("checkDriftBtn")) {
+      el("checkDriftBtn").addEventListener("click", () => checkSchemaDrift(true));
+    }
+    if (el("driftPill")) {
+      el("driftPill").addEventListener("click", () => {
+        if (!lastDriftData) return;
+        const b = el("driftBanner");
+        if (b) b.style.display = b.style.display === "flex" ? "none" : "flex";
+        if (lastDriftData.drifted_table_ids && lastDriftData.drifted_table_ids.length) {
+          applyHighlight(lastDriftData.drifted_table_ids, "ontology", true);
+        }
+      });
+    }
+    if (el("driftHighlightBtn")) {
+      el("driftHighlightBtn").addEventListener("click", () => {
+        if (lastDriftData && lastDriftData.drifted_table_ids && lastDriftData.drifted_table_ids.length) {
+          applyHighlight(lastDriftData.drifted_table_ids, "ontology", true);
+        }
+      });
+    }
+    if (el("syncOntologyBtn")) {
+      el("syncOntologyBtn").addEventListener("click", syncOntologyWithLiveDb);
+    }
+    if (el("driftBannerSyncBtn")) {
+      el("driftBannerSyncBtn").addEventListener("click", syncOntologyWithLiveDb);
+    }
+    if (el("driftDismissBtn")) {
+      el("driftDismissBtn").addEventListener("click", () => {
+        if (el("driftBanner")) el("driftBanner").style.display = "none";
+      });
+    }
+
+    clearInterval(driftPollTimer);
+    driftPollTimer = setInterval(() => {
+      const f = el("statFile") ? el("statFile").textContent : "";
+      if (f.startsWith("mcp://")) checkSchemaDrift(false);
+    }, 30000);
 
     init3DGraph();
     loadAllData();

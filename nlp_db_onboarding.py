@@ -697,6 +697,316 @@ def _execute_sql_for_integration(saved: dict[str, Any], question: str, history: 
     return _execute_sql_for_integration_with_meta(saved, question, history)[0]
 
 
+def _fetch_pg_table_stats(cur) -> dict[str, dict[str, int]]:
+    """Fetch per-table insert/update/delete/live-row counters from pg_stat_user_tables."""
+    stats: dict[str, dict[str, int]] = {}
+    try:
+        cur.execute(
+            "SELECT relname, COALESCE(n_live_tup, 0), COALESCE(n_tup_ins, 0), "
+            "COALESCE(n_tup_upd, 0), COALESCE(n_tup_del, 0) FROM pg_stat_user_tables"
+        )
+        for row in cur.fetchall():
+            vals = list(row.values()) if isinstance(row, dict) else list(row)
+            stats[str(vals[0])] = {
+                "live": int(vals[1] or 0),
+                "ins": int(vals[2] or 0),
+                "upd": int(vals[3] or 0),
+                "del": int(vals[4] or 0),
+            }
+    except Exception:
+        pass
+    return stats
+
+
+def detect_schema_drift(
+    integration_id: str,
+    current_dfs: dict[str, pd.DataFrame],
+    current_row_counts: Optional[dict[str, int]] = None,
+    prev_pg_stats: Optional[dict[str, dict[str, int]]] = None,
+) -> dict[str, Any]:
+    """Compare live DB information_schema columns against the current ontology's tables/columns (0 LLM tokens)."""
+    saved = _load_saved_connections().get(integration_id)
+    if not saved:
+        raise RuntimeError(f"Saved connection '{integration_id}' not found.")
+
+    engine = saved["engine"]
+    if engine == "postgresql":
+        c, _ = _open_pg(saved)
+        col_sql = (
+            "SELECT table_name, column_name "
+            "FROM information_schema.columns "
+            "WHERE table_schema NOT IN ('pg_catalog', 'information_schema') "
+            "AND table_name IN ("
+            "  SELECT table_name FROM information_schema.tables "
+            "  WHERE table_schema NOT IN ('pg_catalog', 'information_schema') AND table_type = 'BASE TABLE'"
+            ") "
+            "ORDER BY table_name, ordinal_position"
+        )
+    elif engine == "mssql":
+        c = _open_mssql(saved)
+        col_sql = (
+            "SELECT c.TABLE_NAME, c.COLUMN_NAME "
+            "FROM INFORMATION_SCHEMA.COLUMNS c "
+            "JOIN INFORMATION_SCHEMA.TABLES t ON c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME "
+            "WHERE t.TABLE_TYPE = 'BASE TABLE' "
+            "ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION"
+        )
+    elif engine == "mysql":
+        c = _open_mysql(saved)
+        col_sql = (
+            "SELECT c.table_name, c.column_name "
+            "FROM information_schema.columns c "
+            "JOIN information_schema.tables t ON c.table_schema = t.table_schema AND c.table_name = t.table_name "
+            "WHERE c.table_schema = DATABASE() AND t.table_type = 'BASE TABLE' "
+            "ORDER BY c.table_name, c.ordinal_position"
+        )
+    elif engine == "oracle":
+        c = _open_oracle(saved)
+        col_sql = (
+            "SELECT TABLE_NAME, COLUMN_NAME "
+            "FROM USER_TAB_COLUMNS "
+            "ORDER BY TABLE_NAME, COLUMN_ID"
+        )
+    else:
+        raise RuntimeError(f"Unsupported engine '{engine}'.")
+
+    live_cols: dict[str, list[str]] = {}
+    cur_pg_stats: dict[str, dict[str, int]] = {}
+    try:
+        cur = c.cursor()
+        cur.execute(col_sql)
+        for r in cur.fetchall():
+            vals = list(r.values()) if isinstance(r, dict) else list(r)
+            tname, cname = str(vals[0]), str(vals[1])
+            live_cols.setdefault(tname, []).append(cname)
+        if engine == "postgresql":
+            cur_pg_stats = _fetch_pg_table_stats(cur)
+    finally:
+        c.close()
+
+    ont_cols: dict[str, list[str]] = {
+        str(t): [str(col) for col in df.columns]
+        for t, df in (current_dfs or {}).items()
+    }
+
+    live_set = set(live_cols.keys())
+    ont_set = set(ont_cols.keys())
+
+    added_tables = sorted(live_set - ont_set)
+    dropped_tables = sorted(ont_set - live_set)
+    modified_tables: dict[str, dict[str, list[str]]] = {}
+
+    for t in sorted(live_set & ont_set):
+        l_set = set(live_cols[t])
+        o_set = set(ont_cols[t])
+        added_c = [col for col in live_cols[t] if col not in o_set]
+        dropped_c = [col for col in ont_cols[t] if col not in l_set]
+        if added_c or dropped_c:
+            modified_tables[t] = {
+                "added_columns": added_c,
+                "dropped_columns": dropped_c,
+            }
+
+    data_changes: dict[str, dict[str, int]] = {}
+    if engine == "postgresql" and prev_pg_stats and cur_pg_stats:
+        for t in sorted(live_set & ont_set):
+            p_st = prev_pg_stats.get(t)
+            c_st = cur_pg_stats.get(t)
+            if p_st and c_st:
+                d_ins = max(0, c_st["ins"] - p_st["ins"])
+                d_upd = max(0, c_st["upd"] - p_st["upd"])
+                d_del = max(0, c_st["del"] - p_st["del"])
+                if d_ins or d_upd or d_del:
+                    data_changes[t] = {"inserted": d_ins, "updated": d_upd, "deleted": d_del}
+
+    drifted_table_ids = sorted(
+        set(added_tables) | set(dropped_tables) | set(modified_tables.keys()) | set(data_changes.keys())
+    )
+    total_changes = len(added_tables) + len(dropped_tables) + len(modified_tables) + len(data_changes)
+    return {
+        "connected": True,
+        "integration_id": integration_id,
+        "engine": engine,
+        "has_drift": total_changes > 0,
+        "total_changes": total_changes,
+        "added_tables": added_tables,
+        "dropped_tables": dropped_tables,
+        "modified_tables": modified_tables,
+        "data_changes": data_changes,
+        "drifted_table_ids": drifted_table_ids,
+    }
+
+
+def sync_ontology_incremental(
+    integration_id: str,
+    state_ref: dict[str, Any],
+    model_choice: Optional[str] = None,
+) -> dict[str, Any]:
+    """Fast incremental sync: only re-samples and re-profiles drifted tables (0 LLM calls if only row data changed)."""
+    if _ENGINE_REF is None:
+        raise RuntimeError("Ontology runtime is not bound.")
+
+    current_dfs = dict(state_ref.get("dfs") or {})
+    live_info = state_ref.get("live_db") or {}
+    if not current_dfs or not state_ref.get("records"):
+        return build_ontology_from_connected_db(integration_id, model_choice=model_choice)
+
+    drift = detect_schema_drift(
+        integration_id,
+        current_dfs,
+        live_info.get("row_counts"),
+        live_info.get("pg_stats"),
+    )
+    if not drift.get("has_drift"):
+        return {
+            "status": "updated",
+            "tables_loaded": live_info.get("row_counts") or {k: int(len(v)) for k, v in current_dfs.items()},
+            "kg_nodes": int(state_ref["G"].number_of_nodes()) if state_ref.get("G") is not None else 0,
+            "kg_edges": int(state_ref["G"].number_of_edges()) if state_ref.get("G") is not None else 0,
+            "storage_backend": f"live:{drift.get('engine')}",
+            "ontology": _ENGINE_REF.export_ontology_graph(current_dfs, custom_ontology=state_ref.get("custom_ontology")),
+            "kg": _ENGINE_REF.export_kg_graph(state_ref["G"]) if state_ref.get("G") is not None else {"nodes": [], "links": []},
+            "summary": "Ontology is already up to date with the live database.",
+        }
+
+    added_tables = list(drift.get("added_tables") or [])
+    dropped_tables = list(drift.get("dropped_tables") or [])
+    modified_tables = list((drift.get("modified_tables") or {}).keys())
+    data_tables = list((drift.get("data_changes") or {}).keys())
+    schema_changed = sorted(set(added_tables) | set(modified_tables))
+
+    # If many tables changed, do a full rebuild
+    if len(schema_changed) > 8:
+        return build_ontology_from_connected_db(integration_id, model_choice=model_choice)
+
+    saved = _load_saved_connections().get(integration_id)
+    if not saved:
+        raise RuntimeError(f"Saved connection '{integration_id}' not found.")
+
+    engine = saved["engine"]
+    if engine == "postgresql":
+        c, _ = _open_pg(saved)
+        quote = lambda s: f'"{s}"'
+    elif engine == "mssql":
+        c = _open_mssql(saved)
+        quote = lambda s: f"[{s}]"
+    elif engine == "mysql":
+        c = _open_mysql(saved)
+        quote = lambda s: f"`{s}`"
+    elif engine == "oracle":
+        c = _open_oracle(saved)
+        quote = lambda s: f'"{s}"'
+    else:
+        raise RuntimeError(f"Unsupported engine '{engine}'.")
+
+    row_counts = dict(live_info.get("row_counts") or {k: int(len(v)) for k, v in current_dfs.items()})
+    pg_stats_snapshot = dict(live_info.get("pg_stats") or {})
+    tables_to_fetch = sorted(set(schema_changed) | set(data_tables))
+
+    # Remove dropped tables
+    for dt in dropped_tables:
+        current_dfs.pop(dt, None)
+        row_counts.pop(dt, None)
+
+    try:
+        cur = c.cursor()
+        for tbl_n in tables_to_fetch:
+            tbl_ref = quote(tbl_n)
+            sample_sql = (
+                f"SELECT TOP 50 * FROM {tbl_ref}"
+                if engine == "mssql"
+                else f"SELECT * FROM {tbl_ref} FETCH FIRST 50 ROWS ONLY"
+                if engine == "oracle"
+                else f"SELECT * FROM {tbl_ref} LIMIT 50"
+            )
+            try:
+                cur.execute(f"SELECT COUNT(*) FROM {tbl_ref}")
+                cnt_row = cur.fetchone()
+                cnt_val = list(cnt_row.values())[0] if isinstance(cnt_row, dict) else cnt_row[0]
+                row_counts[tbl_n] = int(cnt_val or 0)
+            except Exception:
+                pass
+            try:
+                cur.execute(sample_sql)
+                cols = [d[0] for d in (cur.description or [])]
+                data = cur.fetchall()
+                if cols:
+                    df_rows = [list(x.values()) if isinstance(x, dict) else list(x) for x in data]
+                    current_dfs[tbl_n] = pd.DataFrame(df_rows, columns=cols)
+            except Exception:
+                pass
+        if engine == "postgresql":
+            pg_stats_snapshot = _fetch_pg_table_stats(cur)
+    finally:
+        c.close()
+
+    records = [
+        r for r in (state_ref.get("records") or [])
+        if not (r[1] == "table" and r[0] in set(dropped_tables) | set(schema_changed))
+    ]
+    custom_ontology = [
+        item for item in (state_ref.get("custom_ontology") or [])
+        if not (item.get("kind") == "table" and item.get("id") in set(dropped_tables) | set(schema_changed))
+    ]
+
+    if schema_changed:
+        sub_dfs = {t: current_dfs[t] for t in schema_changed if t in current_dfs}
+        if sub_dfs:
+            if model_choice and str(model_choice).strip():
+                ingest_model = _ENGINE_REF.resolve_model_choice(model_choice)
+            else:
+                ingest_model = "openai:gpt-4.1-mini" if _ENGINE_REF.is_openai_configured() else f"gemma:{_ENGINE_REF.LOCAL_LLM_MODEL}"
+            sub_overlaps = _ENGINE_REF._detect_overlapping_columns(current_dfs)
+            ddl, summary, meta, prev, _ = _ENGINE_REF._profile_schema_and_ddl(sub_dfs, ingest_model, db_engine=engine)
+            sub_recs, sub_ont, _, _ = _ENGINE_REF._subagent_ontology_builder(
+                sub_dfs, summary, meta, ddl, prev, sub_overlaps, ingest_model
+            )
+            records.extend(r for r in sub_recs if r[1] == "table")
+            custom_ontology.extend(item for item in sub_ont if item.get("kind") == "table")
+
+    # Fast deterministic KG refresh using cached kg_spec if available
+    kg_spec = next((item.get("kg_spec") for item in custom_ontology if item.get("kind") == "kg_spec"), None) or {}
+    overlaps = _ENGINE_REF._detect_overlapping_columns(current_dfs)
+    is_core = set(_ENGINE_REF.CORE_FLIGHT_SHEETS).issubset(current_dfs.keys())
+    G = _ENGINE_REF.build_kg(current_dfs) if is_core else _ENGINE_REF.nx.DiGraph()
+    extra_sheets = [s for s in current_dfs.keys() if s not in _ENGINE_REF.CORE_FLIGHT_SHEETS] if is_core else list(current_dfs.keys())
+    if extra_sheets:
+        G, _ = _ENGINE_REF._build_custom_kg(
+            current_dfs,
+            extra_sheets,
+            kg_spec.get("inferred_nodes") or {},
+            kg_spec.get("inferred_edges") or [],
+            kg_spec.get("entity_hubs") or [],
+            overlaps,
+            G=G,
+            is_core_flight=is_core,
+        )
+
+    vectors = _ENGINE_REF.embed_texts([r[3] for r in records])
+    state_ref["dfs"] = current_dfs
+    state_ref["records"] = records
+    state_ref["vectors"] = vectors
+    state_ref["G"] = G
+    state_ref["custom_ontology"] = custom_ontology
+    state_ref["live_db"] = {
+        "integration_id": integration_id,
+        "engine": engine,
+        "row_counts": row_counts,
+        "pg_stats": pg_stats_snapshot,
+    }
+
+    return {
+        "status": "updated",
+        "tables_loaded": row_counts,
+        "kg_nodes": int(G.number_of_nodes()),
+        "kg_edges": int(G.number_of_edges()),
+        "storage_backend": f"live:{engine}",
+        "ontology": _ENGINE_REF.export_ontology_graph(current_dfs, custom_ontology=custom_ontology),
+        "kg": _ENGINE_REF.export_kg_graph(G),
+        "summary": f"Incrementally synced {len(tables_to_fetch)} changed table(s) ({len(dropped_tables)} dropped).",
+    }
+
+
 def execute_live_select(integration_id: str, sql: str) -> pd.DataFrame:
     """Execute a read-only SELECT/WITH query directly against the connected live database."""
     saved = _load_saved_connections().get(integration_id)
@@ -777,6 +1087,7 @@ def build_ontology_from_connected_db(
         raise RuntimeError(f"Unsupported engine '{engine}'.")
 
     table_row_counts: dict[str, int] = {}
+    pg_stats_snapshot: dict[str, dict[str, int]] = {}
     try:
         cur = c.cursor()
         cur.execute(list_sql)
@@ -818,6 +1129,8 @@ def build_ontology_from_connected_db(
                     _emit(f"Sampled table {idx}/{len(target_rows)}: {tbl_n} ({table_row_counts[tbl_n]} total rows)")
             except Exception:
                 continue
+        if engine == "postgresql":
+            pg_stats_snapshot = _fetch_pg_table_stats(cur)
     finally:
         c.close()
 
@@ -898,7 +1211,12 @@ def build_ontology_from_connected_db(
 
     _STATE_REF["excel_path"] = f"mcp://{integration_id}"
     _STATE_REF["source_paths"] = [f"mcp://{integration_id}"]
-    _STATE_REF["live_db"] = {"integration_id": integration_id, "engine": engine, "row_counts": table_row_counts}
+    _STATE_REF["live_db"] = {
+        "integration_id": integration_id,
+        "engine": engine,
+        "row_counts": table_row_counts,
+        "pg_stats": pg_stats_snapshot,
+    }
     _STATE_REF["dfs"] = dfs
     _STATE_REF["records"] = records
     _STATE_REF["vectors"] = vectors

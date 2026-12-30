@@ -314,6 +314,17 @@ def ask_question(req: AskRequest):
             new_desc = edit_plan.get("table_description")
             updated_flag = False
 
+            # Resolve exact table name (fallback to matching any table name mentioned in q or target_tbl)
+            table_names_avail = [r[0] for r in records if r[1] == "table"]
+            matched_tbl = next((t for t in table_names_avail if t.lower() == target_tbl.lower()), None)
+            if not matched_tbl:
+                matched_tbl = next(
+                    (t for t in sorted(table_names_avail, key=len, reverse=True) if re.search(rf"\b{re.escape(t)}\b", f"{target_tbl} {q}", re.I)),
+                    None,
+                )
+            if matched_tbl:
+                target_tbl = matched_tbl
+
             # Resolve exact DB column casing (and auto-correct if LLM swapped column/alias)
             dfs_ref = STATE.get("dfs") or {}
             real_cols = list(dfs_ref[target_tbl].columns) if target_tbl in dfs_ref else []
@@ -325,10 +336,23 @@ def ask_question(req: AskRequest):
                         break
             real_cols_low = {str(c).lower(): str(c) for c in real_cols}
 
+            # Existing aliases on this table (so renaming an alias back to original or another name works)
+            existing_aliases_tbl = {}
+            for item in (STATE.get("custom_ontology") or []):
+                if item.get("kind") == "table" and str(item.get("id", "")).lower() == target_tbl.lower():
+                    existing_aliases_tbl = dict(item.get("column_aliases") or {})
+                    break
+            alias_to_real = {str(v).lower(): str(k) for k, v in existing_aliases_tbl.items()}
+
             # Deterministic override if user explicitly wrote "rename [column] X to Y"
             m_ren = re.search(r"\brename\s+(?:the\s+)?(?:column\s+)?([a-zA-Z0-9_]+)\s+to\s+([a-zA-Z0-9_]+)", q, re.I)
-            if m_ren and m_ren.group(1).lower() in real_cols_low:
-                aliases = [{"column": real_cols_low[m_ren.group(1).lower()], "alias": m_ren.group(2), "description": ""}]
+            if m_ren:
+                src_low = m_ren.group(1).lower()
+                dst_raw = m_ren.group(2)
+                if src_low in alias_to_real:
+                    aliases = [{"column": alias_to_real[src_low], "alias": dst_raw, "description": ""}]
+                elif src_low in real_cols_low:
+                    aliases = [{"column": real_cols_low[src_low], "alias": dst_raw, "description": ""}]
 
             alias_notes = []
             alias_map = {}
@@ -336,7 +360,10 @@ def ask_question(req: AskRequest):
                 if isinstance(a, dict) and a.get("column") and a.get("alias"):
                     c_raw = str(a["column"]).strip()
                     al_raw = str(a["alias"]).strip()
-                    if c_raw.lower() in real_cols_low:
+                    if c_raw.lower() in alias_to_real:
+                        c_exact = alias_to_real[c_raw.lower()]
+                        al_exact = al_raw
+                    elif c_raw.lower() in real_cols_low:
                         c_exact = real_cols_low[c_raw.lower()]
                         al_exact = al_raw
                     elif al_raw.lower() in real_cols_low:
@@ -363,21 +390,27 @@ def ask_question(req: AskRequest):
 
             if updated_flag:
                 STATE["records"] = records
-                if STATE.get("custom_ontology"):
-                    for item in STATE["custom_ontology"]:
-                        if item.get("kind") == "table" and str(item.get("id", "")).lower() == target_tbl.lower():
-                            for r in records:
-                                if r[1] == "table" and r[0].lower() == target_tbl.lower():
-                                    item["content"] = r[3]
-                                    break
-                            if alias_map:
-                                existing_aliases = dict(item.get("column_aliases") or {})
-                                existing_aliases.update(alias_map)
-                                item["column_aliases"] = existing_aliases
+                if STATE.get("custom_ontology") is None:
+                    STATE["custom_ontology"] = []
+                matched_item = None
+                for item in STATE["custom_ontology"]:
+                    if item.get("kind") == "table" and str(item.get("id", "")).lower() == target_tbl.lower():
+                        matched_item = item
+                        break
+                updated_content = next((r[3] for r in records if r[1] == "table" and r[0].lower() == target_tbl.lower()), "")
+                if matched_item is None:
+                    matched_item = {"id": target_tbl, "kind": "table", "label": target_tbl, "content": updated_content}
+                    STATE["custom_ontology"].append(matched_item)
+                else:
+                    matched_item["content"] = updated_content
+                if alias_map:
+                    existing_aliases = dict(matched_item.get("column_aliases") or {})
+                    existing_aliases.update(alias_map)
+                    matched_item["column_aliases"] = existing_aliases
                 STATE["vectors"] = engine.embed_texts([r[3] for r in records])
 
-            summary_msg = str(edit_plan.get("summary") or "").strip() or (
-                f"Updated ontology metadata for '{target_tbl}' (database was NOT modified)."
+            summary_msg = (
+                (str(edit_plan.get("summary") or "").strip() or f"Updated ontology metadata for '{target_tbl}' (database was NOT modified).")
                 if updated_flag
                 else f"Could not find table '{target_tbl}' in the current ontology."
             )
@@ -660,6 +693,61 @@ def mcp_db_chat(req: McpDbChatRequest):
             history=req.history,
             model_choice=req.model_choice,
         )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+class McpDbSyncRequest(BaseModel):
+    model_choice: Optional[str] = None
+
+
+@app.get("/api/mcp/db/drift")
+def mcp_db_drift():
+    live_info = STATE.get("live_db")
+    if not live_info or not live_info.get("integration_id"):
+        return {
+            "connected": False,
+            "has_drift": False,
+            "total_changes": 0,
+            "added_tables": [],
+            "dropped_tables": [],
+            "modified_tables": {},
+            "drifted_table_ids": [],
+        }
+    try:
+        return mcp_db.detect_schema_drift(
+            live_info["integration_id"],
+            STATE.get("dfs") or {},
+            live_info.get("row_counts"),
+            live_info.get("pg_stats"),
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/mcp/db/sync")
+def mcp_db_sync(req: Optional[McpDbSyncRequest] = None):
+    live_info = STATE.get("live_db")
+    if not live_info or not live_info.get("integration_id"):
+        raise HTTPException(status_code=400, detail="No active live MCP database connection.")
+    try:
+        mc = req.model_choice if req and req.model_choice else None
+        result = mcp_db.sync_ontology_incremental(
+            live_info["integration_id"],
+            STATE,
+            model_choice=mc,
+        )
+        result["state"] = _state_payload()
+        result["drift"] = {
+            "connected": True,
+            "has_drift": False,
+            "total_changes": 0,
+            "added_tables": [],
+            "dropped_tables": [],
+            "modified_tables": {},
+            "drifted_table_ids": [],
+        }
+        return result
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
