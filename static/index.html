@@ -328,6 +328,74 @@
     .anim-node-b { animation: nodeOrbitB 2.6s ease-in-out infinite; }
     .anim-pulse { animation: nodePulse 1.6s ease-in-out infinite; }
     .anim-edge { animation: edgePulse 1.8s ease-in-out infinite; }
+    @keyframes mcpSpin {
+      to { transform: rotate(360deg); }
+    }
+    .mcp-spinner {
+      display: inline-block;
+      width: 14px;
+      height: 14px;
+      border: 2px solid var(--border);
+      border-top-color: #2563eb;
+      border-radius: 50%;
+      animation: mcpSpin 0.75s linear infinite;
+      flex-shrink: 0;
+    }
+    .toast-msg {
+      position: fixed;
+      top: 18px;
+      right: 20px;
+      z-index: 9999;
+      padding: 10px 16px;
+      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 600;
+      box-shadow: 0 10px 25px rgba(15, 23, 42, 0.16);
+      border: 1px solid #bbf7d0;
+      background: #ecfdf5;
+      color: #065f46;
+      opacity: 0;
+      transform: translateY(-8px);
+      transition: opacity 0.2s ease, transform 0.2s ease;
+      pointer-events: none;
+    }
+    .toast-msg.show { opacity: 1; transform: translateY(0); }
+    .toast-msg.warn { background: #fffbeb; color: #92400e; border-color: #fde68a; }
+    .toast-msg.info { background: #eff6ff; color: #1e40af; border-color: #bfdbfe; }
+    @keyframes mcpSpin {
+      to { transform: rotate(360deg); }
+    }
+    .mcp-spinner {
+      display: inline-block;
+      width: 14px;
+      height: 14px;
+      border: 2px solid var(--border);
+      border-top-color: #2563eb;
+      border-radius: 50%;
+      animation: mcpSpin 0.75s linear infinite;
+      flex-shrink: 0;
+    }
+    .toast-msg {
+      position: fixed;
+      top: 18px;
+      right: 20px;
+      z-index: 9999;
+      padding: 10px 16px;
+      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 600;
+      box-shadow: 0 10px 25px rgba(15, 23, 42, 0.16);
+      border: 1px solid #bbf7d0;
+      background: #ecfdf5;
+      color: #065f46;
+      opacity: 0;
+      transform: translateY(-8px);
+      transition: opacity 0.2s ease, transform 0.2s ease;
+      pointer-events: none;
+    }
+    .toast-msg.show { opacity: 1; transform: translateY(0); }
+    .toast-msg.warn { background: #fffbeb; color: #92400e; border-color: #fde68a; }
+    .toast-msg.info { background: #eff6ff; color: #1e40af; border-color: #bfdbfe; }
     .proc-info {
       display: flex;
       flex-direction: column;
@@ -1160,12 +1228,24 @@
         </label>
         <span class="pill">KG: <strong id="statKG">-</strong></span>
         <span id="ingestTokenPill" class="pill" style="display:none;" title="Schema + Ontology + KG Build Tokens">Build Tokens: <strong id="statBuildTokens">-</strong></span>
+        <button id="checkDriftBtn" class="btn btn-sm" type="button" style="display:none;" title="Compare live DB schema against current ontology">Check Drift</button>
+        <button id="driftPill" class="btn btn-sm" type="button" style="display:none; background:#fef3c7; border-color:#f59e0b; color:#92400e;" title="Click to inspect drift and highlight tables in 3D">Schema Drift: 0</button>
+        <button id="syncOntologyBtn" class="btn btn-primary btn-sm" type="button" style="display:none;">Sync Ontology</button>
         <button id="openDescModalBtn" class="btn btn-sm" type="button">Description <span id="descLowConfBadge" class="badge badge-review" style="display:none;">0</span></button>
         <button id="openMcpDbModalBtn" class="btn btn-sm" type="button">MCP Database</button>
         <button id="openUploadModalBtn" class="btn btn-sm" type="button">Upload Workbook</button>
         <button id="toggleDeckBtn" class="btn btn-deck btn-sm" type="button">Ontology &amp; KG 3D</button>
       </div>
     </header>
+
+    <div id="driftBanner" style="display:none; padding:8px 22px; background:#fffbeb; border-bottom:1px solid #fcd34d; color:#78350f; font-size:12px; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
+      <div id="driftSummaryText" style="flex:1; min-width:240px;"></div>
+      <div style="display:flex; gap:8px; align-items:center;">
+        <button id="driftHighlightBtn" class="btn btn-sm" type="button" style="border-color:#f59e0b; color:#92400e;">Highlight in 3D</button>
+        <button id="driftBannerSyncBtn" class="btn btn-primary btn-sm" type="button">Sync Ontology</button>
+        <button id="driftDismissBtn" class="btn btn-sm" type="button">Hide</button>
+      </div>
+    </div>
 
     <div class="workspace">
       <!-- LEFT / MAIN WORKSPACE: CHAT THREAD ON TOP + CHIPS & CHAT BOX DOCKED AT BOTTOM -->
@@ -1273,7 +1353,12 @@
   <dialog id="mcpDbModal" class="upload-dialog" aria-labelledby="mcpDbModalTitle">
     <div class="modal-header">
       <h2 id="mcpDbModalTitle">Natural Language MCP Database &amp; Ontology</h2>
-      <div style="display:flex; gap:8px; align-items:center;">
+      <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+        <select id="mcpBuildModelSelect" class="model-select" aria-label="Select DB Ontology Build Model" style="display:none;">
+          <option value="gemma:google/gemma-4-26B-A4B-it">Gemma 4 26B (Cloud vLLM)</option>
+          <option value="anthropic:claude-haiku-4-5-20251001">Claude Haiku 4.5 (Anthropic API)</option>
+          <option value="openai:gpt-4.1-mini">OpenAI (gpt-4.1-mini)</option>
+        </select>
         <button id="mcpBuildOntologyBtn" class="btn btn-primary btn-sm" type="button" style="display:none;">Build Ontology &amp; KG</button>
         <button id="mcpHistoryBtn" class="btn btn-sm" type="button">History (0)</button>
         <button id="mcpNewConnBtn" class="btn btn-sm" type="button">New Connection</button>
@@ -1926,6 +2011,8 @@
       }
     }
 
+    let inspectedNodeId = null;
+
     function showInspector(node) {
       const baseTitle = node.label || node.id;
       const ffSuffix = (node.full_form && node.full_form !== baseTitle) ? ` — ${node.full_form}` : "";
@@ -2217,6 +2304,26 @@
 
       el("statKG").textContent = `${state.kg_nodes} nodes · ${state.kg_edges} edges`;
       updateDescBadge(state.low_confidence_count || 0);
+
+      const isMcpLive = String(state.file_name || "").startsWith("mcp://");
+      if (el("checkDriftBtn")) {
+        el("checkDriftBtn").style.display = isMcpLive ? "inline-flex" : "none";
+      }
+      if (!isMcpLive) {
+        clearDriftUi();
+      } else {
+        checkSchemaDrift(false);
+      }
+
+      if (Array.isArray(state.active_mcp_connections) && mcpConnectedId && !state.active_mcp_connections.includes(mcpConnectedId)) {
+        mcpConnectedId = null;
+        mcpDraftId = null;
+        mcpDraftConn = null;
+        mcpSessions = [];
+        try { localStorage.removeItem(MCP_STORAGE_KEY); } catch {}
+        mcpMessages = [{ role: "assistant", content: mcpGreeting }];
+        if (el("ingestTokenPill")) el("ingestTokenPill").style.display = "none";
+      }
 
       currentTablesMap = state.tables || {};
       const tableParts = Object.entries(currentTablesMap).map(([k, v]) => `${k} (${v})`);
@@ -3218,6 +3325,23 @@
         const data = await readJsonSafe(res);
         if (!res.ok) throw new Error(data.detail || "Request failed");
         stopProcessingAnimation();
+        if (data.ontologyUpdated) {
+          if (data.ontology) graphData.ontology = data.ontology;
+          if (data.kg) graphData.kg = data.kg;
+          if (data.state) applyState(data.state);
+          shouldAutoFit = true;
+          renderActiveGraph();
+          if (inspectedNodeId && el("nodeInspector") && el("nodeInspector").style.display === "block") {
+            const activeNodes = (activeView === "ontology" ? graphData.ontology?.nodes : graphData.kg?.nodes) || [];
+            const refreshed = activeNodes.find((n) => n.id === inspectedNodeId);
+            if (refreshed) showInspector(refreshed);
+          }
+          if (activeView === "data" && activeTableName) loadDataSheet(activeTableName);
+          if (data.ingestion_report) renderIngestionReport(data.ingestion_report);
+        }
+        el("askStatus").textContent = data.ontologyUpdated
+          ? (data.ontologyOnly ? "Ontology updated (database untouched)." : "DB updated & Ontology/KG refreshed.")
+          : "";
         appendChatTurn(q, data);
         if (Array.isArray(data.followup_questions) && data.followup_questions.length > 0) {
           renderDemoChips(data.followup_questions);
@@ -3647,6 +3771,176 @@
       }
     });
 
+    let lastDriftData = null;
+    let driftPollTimer = null;
+
+    function clearDriftUi() {
+      lastDriftData = null;
+      if (el("driftPill")) el("driftPill").style.display = "none";
+      if (el("syncOntologyBtn")) el("syncOntologyBtn").style.display = "none";
+      if (el("driftBanner")) el("driftBanner").style.display = "none";
+    }
+
+    function renderDriftUi(drift, openBanner = false) {
+      lastDriftData = drift;
+      const pill = el("driftPill");
+      const syncBtn = el("syncOntologyBtn");
+      const banner = el("driftBanner");
+      const txt = el("driftSummaryText");
+      if (!drift || !drift.connected || !drift.has_drift) {
+        if (pill) pill.style.display = "none";
+        if (syncBtn) syncBtn.style.display = "none";
+        if (banner) banner.style.display = "none";
+        return;
+      }
+      if (pill) {
+        pill.textContent = `Schema Drift: ${drift.total_changes} change(s)`;
+        pill.style.display = "inline-flex";
+      }
+      if (syncBtn) syncBtn.style.display = "inline-flex";
+      if (txt) {
+        const parts = [];
+        if (drift.added_tables && drift.added_tables.length) {
+          parts.push(`Inserted Table(s): ${drift.added_tables.join(", ")}`);
+        }
+        if (drift.dropped_tables && drift.dropped_tables.length) {
+          parts.push(`Dropped Table(s): ${drift.dropped_tables.join(", ")}`);
+        }
+        const modEntries = Object.entries(drift.modified_tables || {});
+        for (const [tbl, ch] of modEntries) {
+          const colParts = [];
+          if (ch.added_columns && ch.added_columns.length) colParts.push(`Inserted cols: ${ch.added_columns.join(", ")}`);
+          if (ch.dropped_columns && ch.dropped_columns.length) colParts.push(`Dropped cols: ${ch.dropped_columns.join(", ")}`);
+          parts.push(`Updated Table ${tbl} (${colParts.join("; ")})`);
+        }
+        const dataEntries = Object.entries(drift.data_changes || {});
+        for (const [tbl, dc] of dataEntries) {
+          const dParts = [];
+          if (dc.inserted) dParts.push(`Inserted: ${dc.inserted}`);
+          if (dc.updated) dParts.push(`Updated: ${dc.updated}`);
+          if (dc.deleted) dParts.push(`Deleted: ${dc.deleted}`);
+          if (dParts.length) parts.push(`Data Updated in ${tbl} (${dParts.join(", ")})`);
+        }
+        txt.textContent = `Live DB Drift Detected — ${parts.join(" | ")}`;
+      }
+      if (banner && openBanner) {
+        banner.style.display = "flex";
+      }
+    }
+
+    let toastTimer = null;
+    function showToast(message, variant = "success") {
+      let toast = document.getElementById("appToast");
+      if (!toast) {
+        toast = document.createElement("div");
+        toast.id = "appToast";
+        document.body.appendChild(toast);
+      }
+      toast.className = `toast-msg ${variant}`;
+      toast.textContent = message;
+      requestAnimationFrame(() => toast.classList.add("show"));
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => toast.classList.remove("show"), 3200);
+    }
+
+    async function checkSchemaDrift(showStatus = false) {
+      try {
+        const res = await fetch("/api/mcp/db/drift");
+        const drift = await readJsonSafe(res);
+        if (!res.ok) {
+          if (showStatus) showToast("Failed to check schema drift.", "warn");
+          return;
+        }
+        renderDriftUi(drift, showStatus && drift.has_drift);
+        if (showStatus) {
+          if (!drift.connected) {
+            showToast("No live MCP database connected.", "info");
+          } else if (drift.has_drift) {
+            showToast(`Drift detected: ${drift.total_changes} change(s) found.`, "warn");
+          } else {
+            showToast("Everything is up to date — no schema or data drift.", "success");
+          }
+          if (el("askStatus")) {
+            el("askStatus").textContent = drift.has_drift
+              ? `Schema drift detected (${drift.total_changes} change(s)).`
+              : "No schema drift — ontology matches live DB.";
+          }
+        }
+      } catch (_) {
+        if (showStatus) showToast("Failed to check schema drift.", "warn");
+      }
+    }
+
+    async function syncOntologyWithLiveDb() {
+      const syncBtn = el("syncOntologyBtn");
+      const bSyncBtn = el("driftBannerSyncBtn");
+      if (syncBtn) syncBtn.disabled = true;
+      if (bSyncBtn) bSyncBtn.disabled = true;
+      if (el("askStatus")) el("askStatus").textContent = "Syncing ontology with live database...";
+      try {
+        const buildModel = el("mcpBuildModelSelect")
+          ? el("mcpBuildModelSelect").value
+          : (el("modelSelect") ? el("modelSelect").value : null);
+        const res = await fetch("/api/mcp/db/sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model_choice: buildModel }),
+        });
+        const data = await readJsonSafe(res);
+        if (!res.ok) throw new Error(data.detail || "Sync failed");
+        applyOntologyUpdateFromDb(data);
+        await loadAllData();
+        if (data.ingestion_report) renderIngestionReport(data.ingestion_report);
+        clearDriftUi();
+        if (el("askStatus")) {
+          el("askStatus").textContent = `Ontology synced with live DB (${data.kg_nodes ?? 0} KG nodes).`;
+        }
+      } catch (err) {
+        if (el("askStatus")) el("askStatus").textContent = `Sync error: ${err.message}`;
+      } finally {
+        if (syncBtn) syncBtn.disabled = false;
+        if (bSyncBtn) bSyncBtn.disabled = false;
+      }
+    }
+
+    if (el("checkDriftBtn")) {
+      el("checkDriftBtn").addEventListener("click", () => checkSchemaDrift(true));
+    }
+    if (el("driftPill")) {
+      el("driftPill").addEventListener("click", () => {
+        if (!lastDriftData) return;
+        const b = el("driftBanner");
+        if (b) b.style.display = b.style.display === "flex" ? "none" : "flex";
+        if (lastDriftData.drifted_table_ids && lastDriftData.drifted_table_ids.length) {
+          applyHighlight(lastDriftData.drifted_table_ids, "ontology", true);
+        }
+      });
+    }
+    if (el("driftHighlightBtn")) {
+      el("driftHighlightBtn").addEventListener("click", () => {
+        if (lastDriftData && lastDriftData.drifted_table_ids && lastDriftData.drifted_table_ids.length) {
+          applyHighlight(lastDriftData.drifted_table_ids, "ontology", true);
+        }
+      });
+    }
+    if (el("syncOntologyBtn")) {
+      el("syncOntologyBtn").addEventListener("click", syncOntologyWithLiveDb);
+    }
+    if (el("driftBannerSyncBtn")) {
+      el("driftBannerSyncBtn").addEventListener("click", syncOntologyWithLiveDb);
+    }
+    if (el("driftDismissBtn")) {
+      el("driftDismissBtn").addEventListener("click", () => {
+        if (el("driftBanner")) el("driftBanner").style.display = "none";
+      });
+    }
+
+    clearInterval(driftPollTimer);
+    driftPollTimer = setInterval(() => {
+      const f = el("statFile") ? el("statFile").textContent : "";
+      if (f.startsWith("mcp://")) checkSchemaDrift(false);
+    }, 10000);
+
     init3DGraph();
     loadAllData();
     loadChatHistory();
@@ -3768,8 +4062,13 @@
         .replace(/\n/g, "<br>");
     }
 
+    let mcpLoading = false;
+
     function renderMcpChat() {
       el("mcpBuildOntologyBtn").style.display = mcpConnectedId ? "inline-flex" : "none";
+      if (el("mcpBuildModelSelect")) {
+        el("mcpBuildModelSelect").style.display = mcpConnectedId ? "inline-flex" : "none";
+      }
       const box = el("mcpChatThread");
       box.replaceChildren();
       for (const m of mcpMessages) {
@@ -3794,6 +4093,53 @@
           bubble.style.border = "1px solid var(--border)";
         }
         bubble.textContent = String(m.content || "");
+
+        if (m.showBuildModelPicker) {
+          const pickerRow = document.createElement("div");
+          pickerRow.style.display = "flex";
+          pickerRow.style.alignItems = "center";
+          pickerRow.style.gap = "8px";
+          pickerRow.style.flexWrap = "wrap";
+          pickerRow.style.marginTop = "8px";
+
+          const sel = document.createElement("select");
+          sel.className = "model-select";
+          sel.setAttribute("aria-label", "Select Ontology & KG Build Model");
+          const opts = [
+            ["gemma:google/gemma-4-26B-A4B-it", "Gemma 4 26B (Cloud vLLM)"],
+            ["anthropic:claude-haiku-4-5-20251001", "Claude Haiku 4.5 (Anthropic API)"],
+            ["openai:gpt-4.1-mini", "OpenAI (gpt-4.1-mini)"],
+          ];
+          for (const [val, label] of opts) {
+            const o = document.createElement("option");
+            o.value = val;
+            o.textContent = label;
+            sel.appendChild(o);
+          }
+          if (el("mcpBuildModelSelect")) {
+            sel.value = el("mcpBuildModelSelect").value;
+          }
+          sel.addEventListener("change", () => {
+            if (el("mcpBuildModelSelect")) {
+              el("mcpBuildModelSelect").value = sel.value;
+            }
+          });
+
+          const buildBtn = document.createElement("button");
+          buildBtn.type = "button";
+          buildBtn.className = "btn btn-primary btn-sm";
+          buildBtn.textContent = "Build Ontology & KG";
+          buildBtn.addEventListener("click", async () => {
+            if (el("mcpBuildModelSelect")) {
+              el("mcpBuildModelSelect").value = sel.value;
+            }
+            await buildOntologyAndReturnToMain(mcpConnectedId, m.dbLabel || mcpConnectedId);
+          });
+
+          pickerRow.appendChild(sel);
+          pickerRow.appendChild(buildBtn);
+          bubble.appendChild(pickerRow);
+        }
 
         if (m.permissionReport) {
           const perm = document.createElement("div");
@@ -3821,6 +4167,29 @@
 
         wrap.appendChild(bubble);
         box.appendChild(wrap);
+      }
+      if (mcpLoading) {
+        const lWrap = document.createElement("div");
+        lWrap.style.display = "flex";
+        lWrap.style.justifyContent = "flex-start";
+        const lBubble = document.createElement("div");
+        lBubble.style.display = "inline-flex";
+        lBubble.style.alignItems = "center";
+        lBubble.style.gap = "8px";
+        lBubble.style.padding = "8px 12px";
+        lBubble.style.borderRadius = "10px";
+        lBubble.style.fontSize = "12.5px";
+        lBubble.style.background = "var(--panel-2)";
+        lBubble.style.color = "var(--muted)";
+        lBubble.style.border = "1px solid var(--border)";
+        const spin = document.createElement("span");
+        spin.className = "mcp-spinner";
+        const lbl = document.createElement("span");
+        lbl.textContent = "Running database operation...";
+        lBubble.appendChild(spin);
+        lBubble.appendChild(lbl);
+        lWrap.appendChild(lBubble);
+        box.appendChild(lWrap);
       }
       box.scrollTop = box.scrollHeight;
       renderMcpHistory();
@@ -3891,20 +4260,52 @@
 
     async function buildOntologyAndReturnToMain(integrationId, dbLabel) {
       if (!integrationId) return;
+      const buildModel = el("mcpBuildModelSelect") ? el("mcpBuildModelSelect").value : "gemma:google/gemma-4-26B-A4B-it";
       el("mcpBuildOntologyBtn").disabled = true;
-      mcpMessages.push({
+      const progressMsg = {
         role: "assistant",
-        content: "Building Ontology & Knowledge Graph from connected database tables...",
-      });
+        content: `Starting Ontology & Knowledge Graph build using ${MODEL_LABELS[buildModel] || buildModel}...`,
+      };
+      mcpMessages.push(progressMsg);
       renderMcpChat();
       try {
-        const res = await fetch("/api/mcp/db/ontology", {
+        const res = await fetch("/api/mcp/db/ontology/stream", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ integrationId }),
+          body: JSON.stringify({ integrationId, model_choice: buildModel }),
         });
-        const ontData = await readJsonSafe(res);
-        if (!res.ok) throw new Error(ontData.detail || "Ontology build failed");
+        if (!res.ok) {
+          const errData = await readJsonSafe(res);
+          throw new Error(errData.detail || "Ontology build failed");
+        }
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let ontData = null;
+        const lines = [progressMsg.content];
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const parts = buffer.split("\n");
+          buffer = parts.pop() || "";
+          for (const part of parts) {
+            const trimmed = part.trim();
+            if (!trimmed) continue;
+            const evt = JSON.parse(trimmed);
+            if (evt.type === "progress") {
+              lines.push(`• ${evt.message}`);
+              progressMsg.content = lines.join("\n");
+              renderMcpChat();
+            } else if (evt.type === "error") {
+              throw new Error(evt.detail || "Ontology build failed");
+            } else if (evt.type === "done") {
+              ontData = evt.result;
+            }
+          }
+        }
+        if (!ontData) throw new Error("No final result received from ontology builder.");
         applyOntologyUpdateFromDb(ontData);
         await resetActiveChat();
         await loadAllData();
@@ -3948,6 +4349,7 @@
       mcpMessages.push({ role: "user", content: onlyPass ? "••••••" : maskClientText(raw) });
       el("mcpChatInput").value = "";
       el("mcpSendBtn").disabled = true;
+      mcpLoading = true;
       renderMcpChat();
       try {
         const res = await fetch("/api/mcp/db/chat", {
@@ -3959,6 +4361,7 @@
             draftConnection: mcpDraftConn,
             connectedIntegrationId: mcpConnectedId,
             history: mcpMessages.slice(-20).map((m) => ({ role: m.role, content: m.content })),
+            model_choice: el("mcpBuildModelSelect") ? el("mcpBuildModelSelect").value : null,
           }),
         });
         const data = await readJsonSafe(res);
@@ -3972,13 +4375,25 @@
           renderMcpChat();
 
           if (data.permissionReport && data.integrationId) {
-            await buildOntologyAndReturnToMain(data.integrationId, data.permissionReport.databaseName);
+            mcpMessages.push({
+              role: "assistant",
+              content: "Select the model to build your Ontology & Knowledge Graph:",
+              showBuildModelPicker: true,
+              dbLabel: data.permissionReport.databaseName,
+            });
+            saveMcpSession();
+            renderMcpChat();
             return;
           }
           if (data.ontologyBuilt && data.ontologyResult) {
             applyOntologyUpdateFromDb({ ...data.ontologyResult, state: data.ontologyResult.state });
             await loadAllData();
-            el("mcpDbModal").close();
+            if (data.ontologyResult.ingestion_report) {
+              renderIngestionReport(data.ontologyResult.ingestion_report);
+            }
+            if (!data.keepModalOpen) {
+              el("mcpDbModal").close();
+            }
           }
         } else {
           mcpDraftId = data.draftId || null;
@@ -3988,6 +4403,7 @@
       } catch (err) {
         mcpMessages.push({ role: "assistant", content: `Error: ${err.message}` });
       } finally {
+        mcpLoading = false;
         el("mcpSendBtn").disabled = false;
         saveMcpSession();
         renderMcpChat();

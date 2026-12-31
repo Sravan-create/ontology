@@ -1,7 +1,9 @@
 import os
+import re
 import math
 import time
 import json
+import queue
 import shutil
 import sqlite3
 import threading
@@ -9,7 +11,7 @@ import importlib.util
 from typing import Optional
 import pandas as pd
 from fastapi import FastAPI, File, Form, UploadFile, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -38,6 +40,8 @@ STATE = {
     "source_paths": [engine.DEFAULT_EXCEL_PATH],
     "pending_upload_paths": [],
     "pending_model_choice": None,
+    "live_db": None,
+    "ontology_undo_stack": [],
     "dfs": None,
     "records": None,
     "vectors": None,
@@ -74,6 +78,8 @@ def _refresh_state(
 
     STATE["excel_path"] = paths[0]
     STATE["source_paths"] = paths
+    STATE["live_db"] = None
+    STATE["ontology_undo_stack"] = []
     STATE["dfs"] = dfs
     STATE["records"] = records
     STATE["vectors"] = vectors
@@ -103,21 +109,13 @@ mcp_db.bind_ontology_runtime(STATE, engine)
 
 @app.on_event("startup")
 def startup_event():
-    if os.path.exists(STATE_FILE):
-        try:
-            with open(STATE_FILE, "r", encoding="utf-8") as f:
-                saved = json.load(f)
-            saved_paths = [p for p in saved.get("source_paths", []) if os.path.exists(p)]
-            if saved_paths:
-                _refresh_state(
-                    saved_paths,
-                    use_agents=False,
-                    saved_custom_ontology=saved.get("custom_ontology"),
-                    saved_sample_questions=saved.get("sample_questions"),
-                )
-                return
-        except Exception:
-            pass
+    # Clear stale persisted state, MCP DB connections, and SQLite snapshot on fresh server startup
+    for stale_path in (STATE_FILE, getattr(mcp_db, "CONNECTIONS_FILE", ""), engine.DB_PATH):
+        if stale_path and os.path.exists(stale_path):
+            try:
+                os.remove(stale_path)
+            except Exception:
+                pass
     if STATE["excel_path"] and os.path.exists(STATE["excel_path"]):
         _refresh_state(STATE["excel_path"])
     else:
@@ -158,10 +156,14 @@ UPDATE_JOB: dict = {
 def _state_payload():
     dfs = STATE["dfs"] or {}
     G = STATE["G"]
-    src_paths = STATE.get("source_paths") or [STATE["excel_path"]]
+    src_paths = [p for p in (STATE.get("source_paths") or [STATE["excel_path"]]) if p]
+    if not dfs and not any(p.startswith("mcp://") or os.path.exists(p) for p in src_paths):
+        file_name_label = "None (Upload or Connect DB)"
+    else:
+        file_name_label = ", ".join(os.path.basename(p) if not p.startswith("mcp://") else p for p in src_paths) or "None"
     pending = STATE.get("pending_upload_paths") or []
     return {
-        "file_name": ", ".join(os.path.basename(p) for p in src_paths),
+        "file_name": file_name_label,
         "pending_file_name": ", ".join(os.path.basename(p) for p in pending) if pending else None,
         "pending_file_names": [os.path.basename(p) for p in pending],
         "llm_model": engine.LLM_MODEL,
@@ -169,11 +171,16 @@ def _state_payload():
         "anthropic_configured": engine.is_anthropic_configured(),
         "openai_configured": engine.is_openai_configured(),
         "embed_model": engine.EMBED_MODEL,
-        "tables": {name: int(len(df)) for name, df in dfs.items()},
+        "tables": (
+            STATE["live_db"]["row_counts"]
+            if STATE.get("live_db") and STATE["live_db"].get("row_counts")
+            else {name: int(len(df)) for name, df in dfs.items()}
+        ),
         "kg_nodes": int(G.number_of_nodes()) if G is not None else 0,
         "kg_edges": int(G.number_of_edges()) if G is not None else 0,
         "low_confidence_count": engine.get_ontology_descriptions(dfs, STATE.get("custom_ontology"))["low_confidence_count"],
         "sample_questions": STATE["sample_questions"],
+        "active_mcp_connections": list(mcp_db._load_saved_connections().keys()),
     }
 
 
@@ -227,40 +234,43 @@ def list_tables():
 
 @app.get("/api/table/{table_name}")
 def get_table_rows(table_name: str, limit: int = 200):
-    safe_limit = max(1, min(limit, 1000))
-    with STATE_LOCK:
-        dfs = STATE["dfs"] or {}
-        if table_name in dfs:
-            df = dfs[table_name]
-            return {
-                "name": table_name,
-                "total_rows": int(len(df)),
-                "columns": [str(c) for c in df.columns],
-                "rows": _serialize_df_rows(df.head(safe_limit)),
-            }
-
-    # Validated sqlite_master fallback when STATE["dfs"] was refreshed/reloaded
-    try:
-        conn = sqlite3.connect(engine.DB_PATH)
-        cur = conn.cursor()
-        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name = ?", (table_name,))
-        row = cur.fetchone()
-        if not row:
-            conn.close()
-            raise HTTPException(status_code=404, detail=f"Table '{table_name}' not found.")
-        df = pd.read_sql_query(f'SELECT * FROM "{table_name}" LIMIT ?', conn, params=(safe_limit,))
-        total_rows = int(conn.execute(f'SELECT COUNT(*) FROM "{table_name}"').fetchone()[0])
-        conn.close()
-        return {
-            "name": table_name,
-            "total_rows": total_rows,
-            "columns": [str(c) for c in df.columns],
-            "rows": _serialize_df_rows(df),
-        }
-    except HTTPException:
-        raise
-    except Exception:
+    dfs = STATE["dfs"] or {}
+    if table_name not in dfs:
         raise HTTPException(status_code=404, detail=f"Table '{table_name}' not found.")
+    df = dfs[table_name]
+    safe_limit = max(1, min(limit, 1000))
+    live_info = STATE.get("live_db")
+    if live_info and live_info.get("integration_id"):
+        eng = str(live_info.get("engine") or "").lower()
+        total_rows = int((live_info.get("row_counts") or {}).get(table_name, len(df)))
+        try:
+            q_tbl = f"[{table_name}]" if eng == "mssql" else (f"`{table_name}`" if eng == "mysql" else f'"{table_name}"')
+            live_sql = (
+                f"SELECT TOP {safe_limit} * FROM {q_tbl}"
+                if eng == "mssql"
+                else f"SELECT * FROM {q_tbl} FETCH FIRST {safe_limit} ROWS ONLY"
+                if eng == "oracle"
+                else f"SELECT * FROM {q_tbl} LIMIT {safe_limit}"
+            )
+            live_df = mcp_db.execute_live_select(live_info["integration_id"], live_sql)
+            if not live_df.empty:
+                df = live_df
+        except Exception:
+            pass
+    else:
+        total_rows = int(len(df))
+    alias_map = {}
+    for item in (STATE.get("custom_ontology") or []):
+        if item.get("kind") == "table" and str(item.get("id", "")).lower() == table_name.lower():
+            alias_map = dict(item.get("column_aliases") or {})
+            break
+
+    return {
+        "name": table_name,
+        "total_rows": total_rows,
+        "columns": [alias_map.get(str(c), str(c)) for c in df.columns],
+        "rows": _serialize_df_rows(df.head(safe_limit)),
+    }
 
 
 @app.post("/api/model")
@@ -307,6 +317,286 @@ def ask_question(req: AskRequest):
     sid = (req.session_id or "default").strip() or "default"
     chat_context, _, _ = engine.get_compact_chat_context(sid, db_path=engine.DB_PATH)
 
+    excel_src = str(STATE.get("excel_path") or "")
+    is_db_source = excel_src.startswith("mcp://")
+    is_ontology_undo = bool(
+        STATE.get("ontology_undo_stack")
+        and re.search(
+            r"\b(remake\s+it(?:\s+back)?|make\s+(?:that|it)\s+back|undo|revert|change\s+(?:that|it)\s+back|restore\s+it|roll\s*back|back\s+to\s+original)\b",
+            q,
+            re.I,
+        )
+    )
+    if is_ontology_undo:
+        prev_records, prev_custom_ont = STATE["ontology_undo_stack"].pop()
+        STATE["records"] = prev_records
+        STATE["custom_ontology"] = prev_custom_ont
+        STATE["vectors"] = engine.embed_texts([r[3] for r in prev_records])
+        undo_msg = "Reverted the previous ontology change (restored previous column names/descriptions; database untouched)."
+        undo_steps = [{"step": "Ontology Undo", "detail": "Restored previous ontology snapshot from undo stack."}]
+        turn_meta = engine.save_chat_turn_and_maybe_summarize(
+            session_id=sid,
+            active_file=os.path.basename(excel_src) if excel_src else "",
+            question=q,
+            answer=undo_msg,
+            agentic_details={"mode": "kg", "model": target_model or engine.LLM_MODEL, "agent_steps": undo_steps},
+            target_model=target_model or engine.LLM_MODEL,
+            db_path=engine.DB_PATH,
+        )
+        return {
+            "question": q,
+            "mode": "kg",
+            "model": target_model or engine.LLM_MODEL,
+            "source_type": "db" if is_db_source else "file",
+            "sql": None,
+            "columns": [],
+            "rows": [],
+            "answer": undo_msg,
+            "final_answer": undo_msg,
+            "agent_steps": undo_steps,
+            "verification": None,
+            "error": None,
+            "ontologyUpdated": True,
+            "ontologyOnly": True,
+            "session_id": sid,
+            "turn_index": turn_meta["turn_index"],
+            "state": _state_payload(),
+            "ontology": engine.export_ontology_graph(STATE["dfs"] or {}, custom_ontology=STATE.get("custom_ontology")),
+            "kg": None,
+        }
+
+    is_ontology_edit = bool(
+        re.search(r"\b(ontology|data\s*sheet|datasheet|description|alias|meaning)\b", q, re.I)
+        and re.search(r"\b(rename|update|change|set|add|edit|modify|describe)\b", q, re.I)
+    )
+    if is_ontology_edit and STATE.get("records"):
+        try:
+            records = list(STATE["records"])
+            table_cards = [
+                {
+                    "table": r[0],
+                    "columns": [str(c) for c in (STATE.get("dfs") or {}).get(r[0], pd.DataFrame()).columns],
+                    "content": r[3],
+                }
+                for r in records
+                if r[1] == "table"
+            ]
+            sys_p = (
+                "You are an Ontology Metadata Editor. The user wants to update column aliases or descriptions "
+                "ONLY in the semantic ontology (WITHOUT modifying the underlying database). "
+                "Return ONLY valid JSON: "
+                "{\"table\": str, \"table_description\": str|null, "
+                "\"aliases\": [{\"column\": \"<existing DB column name>\", \"alias\": \"<new ontology alias>\", \"description\": str}], \"summary\": str}. "
+                "CRITICAL: 'column' MUST be an existing column from the table's 'columns' list, and 'alias' MUST be the new name."
+            )
+            usr_p = f"Request: {q}\n\nCurrent Ontology Table Cards:\n{json.dumps(table_cards)[:12000]}"
+            edit_plan, edit_usage = engine._call_agent_llm_with_usage(
+                sys_p, usr_p, model=target_model or engine.LLM_MODEL, num_predict=500
+            )
+            target_tbl = str(edit_plan.get("table") or "").strip()
+            aliases = edit_plan.get("aliases") or []
+            new_desc = edit_plan.get("table_description")
+            updated_flag = False
+
+            # Resolve exact table name (fallback to matching any table name mentioned in q or target_tbl)
+            table_names_avail = [r[0] for r in records if r[1] == "table"]
+            matched_tbl = next((t for t in table_names_avail if t.lower() == target_tbl.lower()), None)
+            if not matched_tbl:
+                matched_tbl = next(
+                    (t for t in sorted(table_names_avail, key=len, reverse=True) if re.search(rf"\b{re.escape(t)}\b", f"{target_tbl} {q}", re.I)),
+                    None,
+                )
+            if matched_tbl:
+                target_tbl = matched_tbl
+
+            # Resolve exact DB column casing (and auto-correct if LLM swapped column/alias)
+            dfs_ref = STATE.get("dfs") or {}
+            real_cols = list(dfs_ref[target_tbl].columns) if target_tbl in dfs_ref else []
+            if not real_cols:
+                for tname, tdf in dfs_ref.items():
+                    if tname.lower() == target_tbl.lower():
+                        target_tbl = tname
+                        real_cols = list(tdf.columns)
+                        break
+            real_cols_low = {str(c).lower(): str(c) for c in real_cols}
+
+            # Existing aliases on this table (so renaming an alias back to original or another name works)
+            existing_aliases_tbl = {}
+            for item in (STATE.get("custom_ontology") or []):
+                if item.get("kind") == "table" and str(item.get("id", "")).lower() == target_tbl.lower():
+                    existing_aliases_tbl = dict(item.get("column_aliases") or {})
+                    break
+            alias_to_real = {str(v).lower(): str(k) for k, v in existing_aliases_tbl.items()}
+
+            # Deterministic override if user explicitly wrote "rename [column] X to Y"
+            m_ren = re.search(r"\brename\s+(?:the\s+)?(?:column\s+)?([a-zA-Z0-9_]+)\s+to\s+([a-zA-Z0-9_]+)", q, re.I)
+            if m_ren:
+                src_low = m_ren.group(1).lower()
+                dst_raw = m_ren.group(2)
+                if src_low in alias_to_real:
+                    aliases = [{"column": alias_to_real[src_low], "alias": dst_raw, "description": ""}]
+                elif src_low in real_cols_low:
+                    aliases = [{"column": real_cols_low[src_low], "alias": dst_raw, "description": ""}]
+
+            alias_notes = []
+            alias_map = {}
+            for a in aliases:
+                if isinstance(a, dict) and a.get("column") and a.get("alias"):
+                    c_raw = str(a["column"]).strip()
+                    al_raw = str(a["alias"]).strip()
+                    if c_raw.lower() in alias_to_real:
+                        c_exact = alias_to_real[c_raw.lower()]
+                        al_exact = al_raw
+                    elif c_raw.lower() in real_cols_low:
+                        c_exact = real_cols_low[c_raw.lower()]
+                        al_exact = al_raw
+                    elif al_raw.lower() in real_cols_low:
+                        c_exact = real_cols_low[al_raw.lower()]
+                        al_exact = c_raw
+                    else:
+                        c_exact, al_exact = c_raw, al_raw
+                    desc_part = f" ({a['description']})" if a.get("description") else ""
+                    alias_notes.append(f"{c_exact} -> {al_exact}{desc_part}")
+                    alias_map[c_exact] = al_exact
+
+            for idx, r in enumerate(records):
+                if r[1] == "table" and r[0].lower() == target_tbl.lower():
+                    content = r[3]
+                    if new_desc:
+                        cols_idx = content.find("Columns:")
+                        cols_tail = content[cols_idx:] if cols_idx != -1 else ""
+                        content = f"Table: {r[0]}. {new_desc} {cols_tail}".strip()
+                    if alias_notes:
+                        content = f"{content} Semantic Aliases: {'; '.join(alias_notes)}."
+                    records[idx] = (r[0], r[1], r[2], content)
+                    updated_flag = True
+                    break
+
+            if updated_flag:
+                STATE.setdefault("ontology_undo_stack", []).append(
+                    (
+                        list(STATE["records"]),
+                        [dict(x) for x in (STATE.get("custom_ontology") or [])],
+                    )
+                )
+                STATE["records"] = records
+                if STATE.get("custom_ontology") is None:
+                    STATE["custom_ontology"] = []
+                matched_item = None
+                for item in STATE["custom_ontology"]:
+                    if item.get("kind") == "table" and str(item.get("id", "")).lower() == target_tbl.lower():
+                        matched_item = item
+                        break
+                updated_content = next((r[3] for r in records if r[1] == "table" and r[0].lower() == target_tbl.lower()), "")
+                if matched_item is None:
+                    matched_item = {"id": target_tbl, "kind": "table", "label": target_tbl, "content": updated_content}
+                    STATE["custom_ontology"].append(matched_item)
+                else:
+                    matched_item["content"] = updated_content
+                if alias_map:
+                    existing_aliases = dict(matched_item.get("column_aliases") or {})
+                    existing_aliases.update(alias_map)
+                    matched_item["column_aliases"] = existing_aliases
+                STATE["vectors"] = engine.embed_texts([r[3] for r in records])
+
+            summary_msg = (
+                (str(edit_plan.get("summary") or "").strip() or f"Updated ontology metadata for '{target_tbl}' (database was NOT modified).")
+                if updated_flag
+                else f"Could not find table '{target_tbl}' in the current ontology."
+            )
+            ont_steps = [
+                {"step": "Ontology-Only Update", "detail": f"Updated ontology card for '{target_tbl}' without modifying the database."},
+            ]
+            ont_model = edit_usage.get("model") or target_model or engine.LLM_MODEL
+            turn_meta = engine.save_chat_turn_and_maybe_summarize(
+                session_id=sid,
+                active_file=os.path.basename(excel_src) if excel_src else "",
+                question=q,
+                answer=summary_msg,
+                agentic_details={"mode": "kg", "model": ont_model, "agent_steps": ont_steps},
+                target_model=ont_model,
+                db_path=engine.DB_PATH,
+            )
+            return {
+                "question": q,
+                "mode": "kg",
+                "model": ont_model,
+                "source_type": "db" if is_db_source else "file",
+                "sql": None,
+                "columns": [],
+                "rows": [],
+                "answer": summary_msg,
+                "final_answer": summary_msg,
+                "agent_steps": ont_steps,
+                "verification": None,
+                "error": None,
+                "ontologyUpdated": updated_flag,
+                "ontologyOnly": True,
+                "session_id": sid,
+                "turn_index": turn_meta["turn_index"],
+                "state": _state_payload() if updated_flag else None,
+                "ontology": engine.export_ontology_graph(STATE["dfs"] or {}, custom_ontology=STATE.get("custom_ontology")) if updated_flag else None,
+                "kg": None,
+            }
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+    is_dba_mutation = bool(
+        is_db_source
+        and re.search(
+            r"\b(rename\s+(?:the\s+)?column|alter\s+table|add\s+(?:a\s+)?column|drop\s+(?:the\s+)?column|change\s+column|modify\s+column|update\s+\S+\s+set|insert\s+into|delete\s+from|truncate\s+table|create\s+table)\b|\brename\b.+\bto\b",
+            q,
+            re.I,
+        )
+    )
+    if is_dba_mutation:
+        integ_id = excel_src.split("mcp://", 1)[1]
+        saved_conn = mcp_db._load_saved_connections().get(integ_id)
+        if not saved_conn:
+            raise HTTPException(status_code=400, detail=f"Saved connection '{integ_id}' not found.")
+        try:
+            text, has_mutation, executed_stmts = mcp_db._execute_sql_for_integration_with_meta(
+                saved_conn, q, [], model_choice=target_model
+            )
+            ont_res = None
+            if has_mutation:
+                ont_res = mcp_db.build_ontology_from_connected_db(integ_id, model_choice=target_model)
+            return {
+                "question": q,
+                "mode": "sql",
+                "model": target_model or engine.LLM_MODEL,
+                "source_type": "db",
+                "db_engine": saved_conn.get("engine") or "postgresql",
+                "sql": ";\n".join(executed_stmts) if executed_stmts else None,
+                "columns": [],
+                "rows": [],
+                "answer": text,
+                "final_answer": text,
+                "agent_steps": [
+                    {"step": "MCP DBA Execution", "detail": f"Executed {len(executed_stmts)} statement(s) on {saved_conn.get('engine')}."},
+                    {"step": "Ontology & KG Sync", "detail": "Rebuilt Ontology & Knowledge Graph from updated DB." if has_mutation else "No schema/data mutation."},
+                ],
+                "verification": None,
+                "error": None,
+                "ontologyUpdated": has_mutation,
+                "state": _state_payload() if has_mutation else None,
+                "ontology": ont_res.get("ontology") if ont_res else None,
+                "kg": ont_res.get("kg") if ont_res else None,
+                "ingestion_report": ont_res.get("ingestion_report") if ont_res else None,
+            }
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+    live_info = STATE.get("live_db")
+    live_sql_fn = (
+        (lambda sql: mcp_db.execute_live_select(live_info["integration_id"], sql))
+        if live_info and live_info.get("integration_id")
+        else None
+    )
+    db_dialect = (live_info.get("engine") if live_info else None) or "sqlite"
+
     try:
         res = engine.ask(
             q,
@@ -316,8 +606,9 @@ def ask_question(req: AskRequest):
             db_path=engine.DB_PATH,
             verbose=False,
             model=target_model,
-            dfs=dfs_snap,
-            chat_context=chat_context,
+            dfs=STATE["dfs"],
+            live_sql_fn=live_sql_fn,
+            db_dialect=db_dialect,
         )
     except HTTPException:
         raise
@@ -610,11 +901,13 @@ class McpDbChatRequest(BaseModel):
     draftConnection: Optional[dict] = None
     connectedIntegrationId: Optional[str] = None
     history: Optional[list[dict]] = None
+    model_choice: Optional[str] = None
 
 
 class McpDbOntologyRequest(BaseModel):
     integrationId: str
     tableNames: Optional[list[str]] = None
+    model_choice: Optional[str] = None
 
 
 @app.get("/api/mcp")
@@ -650,9 +943,96 @@ def mcp_db_chat(req: McpDbChatRequest):
             draft_connection=req.draftConnection,
             connected_integration_id=req.connectedIntegrationId,
             history=req.history,
+            model_choice=req.model_choice,
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+class McpDbSyncRequest(BaseModel):
+    model_choice: Optional[str] = None
+
+
+@app.get("/api/mcp/db/drift")
+def mcp_db_drift():
+    live_info = STATE.get("live_db")
+    if not live_info or not live_info.get("integration_id"):
+        return {
+            "connected": False,
+            "has_drift": False,
+            "total_changes": 0,
+            "added_tables": [],
+            "dropped_tables": [],
+            "modified_tables": {},
+            "drifted_table_ids": [],
+        }
+    try:
+        return mcp_db.detect_schema_drift(
+            live_info["integration_id"],
+            STATE.get("dfs") or {},
+            live_info.get("row_counts"),
+            live_info.get("pg_stats"),
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/mcp/db/sync")
+def mcp_db_sync(req: Optional[McpDbSyncRequest] = None):
+    live_info = STATE.get("live_db")
+    if not live_info or not live_info.get("integration_id"):
+        raise HTTPException(status_code=400, detail="No active live MCP database connection.")
+    try:
+        mc = req.model_choice if req and req.model_choice else None
+        result = mcp_db.sync_ontology_incremental(
+            live_info["integration_id"],
+            STATE,
+            model_choice=mc,
+        )
+        result["state"] = _state_payload()
+        result["drift"] = {
+            "connected": True,
+            "has_drift": False,
+            "total_changes": 0,
+            "added_tables": [],
+            "dropped_tables": [],
+            "modified_tables": {},
+            "drifted_table_ids": [],
+        }
+        return result
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/mcp/db/ontology/stream")
+def mcp_db_build_ontology_stream(req: McpDbOntologyRequest):
+    q: queue.Queue = queue.Queue()
+
+    def _worker():
+        try:
+            result = mcp_db.build_ontology_from_connected_db(
+                req.integrationId,
+                table_names=req.tableNames,
+                model_choice=req.model_choice,
+                progress_cb=lambda msg: q.put({"type": "progress", "message": msg}),
+            )
+            result["state"] = _state_payload()
+            q.put({"type": "done", "result": result})
+        except Exception as exc:
+            q.put({"type": "error", "detail": str(exc)})
+        finally:
+            q.put(None)
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+    def _event_gen():
+        while True:
+            item = q.get()
+            if item is None:
+                break
+            yield json.dumps(item) + "\n"
+
+    return StreamingResponse(_event_gen(), media_type="application/x-ndjson")
 
 
 @app.post("/api/mcp/db/ontology")
@@ -669,7 +1049,7 @@ def mcp_db_build_ontology(req: McpDbOntologyRequest):
         res = manager.execute_tool(
             req.integrationId,
             "mcp_db_build_ontology",
-            {"integrationId": req.integrationId, "tableNames": req.tableNames},
+            {"integrationId": req.integrationId, "tableNames": req.tableNames, "modelChoice": req.model_choice},
         )
         text = "\n".join(c.get("text", "") for c in res.get("content", []))
         if res.get("isError"):
