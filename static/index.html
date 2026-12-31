@@ -362,40 +362,6 @@
     .toast-msg.show { opacity: 1; transform: translateY(0); }
     .toast-msg.warn { background: #fffbeb; color: #92400e; border-color: #fde68a; }
     .toast-msg.info { background: #eff6ff; color: #1e40af; border-color: #bfdbfe; }
-    @keyframes mcpSpin {
-      to { transform: rotate(360deg); }
-    }
-    .mcp-spinner {
-      display: inline-block;
-      width: 14px;
-      height: 14px;
-      border: 2px solid var(--border);
-      border-top-color: #2563eb;
-      border-radius: 50%;
-      animation: mcpSpin 0.75s linear infinite;
-      flex-shrink: 0;
-    }
-    .toast-msg {
-      position: fixed;
-      top: 18px;
-      right: 20px;
-      z-index: 9999;
-      padding: 10px 16px;
-      border-radius: 10px;
-      font-size: 13px;
-      font-weight: 600;
-      box-shadow: 0 10px 25px rgba(15, 23, 42, 0.16);
-      border: 1px solid #bbf7d0;
-      background: #ecfdf5;
-      color: #065f46;
-      opacity: 0;
-      transform: translateY(-8px);
-      transition: opacity 0.2s ease, transform 0.2s ease;
-      pointer-events: none;
-    }
-    .toast-msg.show { opacity: 1; transform: translateY(0); }
-    .toast-msg.warn { background: #fffbeb; color: #92400e; border-color: #fde68a; }
-    .toast-msg.info { background: #eff6ff; color: #1e40af; border-color: #bfdbfe; }
     .proc-info {
       display: flex;
       flex-direction: column;
@@ -2014,6 +1980,7 @@
     let inspectedNodeId = null;
 
     function showInspector(node) {
+      inspectedNodeId = node.id;
       const baseTitle = node.label || node.id;
       const ffSuffix = (node.full_form && node.full_form !== baseTitle) ? ` — ${node.full_form}` : "";
       const nodeType = node.type || "Node";
@@ -3347,7 +3314,6 @@
           renderDemoChips(data.followup_questions);
           updateQuestionPlaceholder(data.followup_questions, activeFileName);
         }
-        el("askStatus").textContent = "";
       } catch (err) {
         stopProcessingAnimation();
         el("askStatus").textContent = `Error: ${err.message}`;
@@ -4387,6 +4353,7 @@
           }
           if (data.ontologyBuilt && data.ontologyResult) {
             applyOntologyUpdateFromDb({ ...data.ontologyResult, state: data.ontologyResult.state });
+            await resetActiveChat();
             await loadAllData();
             if (data.ontologyResult.ingestion_report) {
               renderIngestionReport(data.ontologyResult.ingestion_report);

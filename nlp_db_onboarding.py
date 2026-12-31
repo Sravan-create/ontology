@@ -472,11 +472,64 @@ def _open_mysql(conn: dict[str, Any]):
 
 def _open_oracle(conn: dict[str, Any]):
     import oracledb
-    return oracledb.connect(
+    c = oracledb.connect(
         user=conn.get("username", ""),
         password=conn.get("password", ""),
         dsn=f"{conn.get('host', 'localhost')}:{int(conn.get('port') or 1521)}/{conn.get('database', 'ORCL')}",
     )
+    c.autocommit = True
+    return c
+
+
+def _quote_ident(engine: str, ident: str) -> str:
+    s = str(ident)
+    if engine == "mssql":
+        return f"[{s.replace(']', ']]')}]"
+    if engine == "mysql":
+        return f"`{s.replace('`', '``')}`"
+    return f'"{s.replace(chr(34), chr(34) * 2)}"'
+
+
+def _strip_leading_sql_comments(sql: str) -> str:
+    s = (sql or "").strip()
+    while s:
+        if s.startswith("--"):
+            nl = s.find("\n")
+            s = s[nl + 1:].lstrip() if nl != -1 else ""
+        elif s.startswith("/*"):
+            end = s.find("*/", 2)
+            s = s[end + 2:].lstrip() if end != -1 else ""
+        else:
+            break
+    return s
+
+
+def _is_readonly_sql(sql: str, allow_show_explain: bool = True) -> bool:
+    stripped = _strip_leading_sql_comments(sql)
+    if not stripped:
+        return False
+    head_pat = r"^(SELECT|WITH|SHOW|EXPLAIN)\b" if allow_show_explain else r"^(SELECT|WITH)\b"
+    if not re.match(head_pat, stripped, re.I):
+        return False
+    # Mask single-quoted strings, double-quoted identifiers, and comments before scanning for mutations
+    masked = re.sub(
+        r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|--[^\n]*|/\*[\s\S]*?\*/",
+        " ",
+        stripped,
+    )
+    if re.search(r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|MERGE|GRANT|REVOKE|REPLACE|EXEC|EXECUTE|CALL)\b", masked, re.I):
+        return False
+    if re.search(r"\bSELECT\b[\s\S]*?\bINTO\b", masked, re.I):
+        return False
+    return True
+
+
+def _rewrite_unquoted_db_ident(stmt: str, db_name: str) -> str:
+    pattern = re.compile(
+        rf"('(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|--[^\n]*|/\*[\s\S]*?\*/)|\b{re.escape(db_name)}\b",
+        re.I,
+    )
+    return pattern.sub(lambda m: m.group(1) if m.group(1) is not None else f'"{db_name}"', stmt)
 
 
 def run_db_permission_inspection(conn: dict[str, Any]) -> dict[str, Any]:
@@ -655,16 +708,15 @@ def _execute_sql_for_integration_with_meta(
         has_mutation = False
         executed_stmts: list[str] = []
         has_upper_pg = engine == "postgresql" and bool(re.search(r"[A-Z]", db_name))
-        unquoted_db = re.compile(rf'(?<!")\b{re.escape(db_name)}\b(?!")', re.I) if has_upper_pg else None
 
         for stmt in stmts:
-            is_read = bool(re.match(r"^(SELECT|WITH|SHOW|EXPLAIN)\b", stmt, re.I))
+            is_read = _is_readonly_sql(stmt, allow_show_explain=True)
             if is_ro and not is_read:
                 return f"Your user on **{db_name}** only has **read-only** permissions.", False, executed_stmts
             if not is_read:
                 has_mutation = True
-            if unquoted_db:
-                stmt = unquoted_db.sub(f'"{db_name}"', stmt)
+            if has_upper_pg:
+                stmt = _rewrite_unquoted_db_ident(stmt, db_name)
             cur.execute(stmt)
             executed_stmts.append(stmt)
             if cur.description:
@@ -676,6 +728,9 @@ def _execute_sql_for_integration_with_meta(
                 ]
             elif getattr(cur, "rowcount", None) and cur.rowcount > 0:
                 total_affected += cur.rowcount
+
+        if has_mutation and engine == "oracle":
+            c.commit()
 
         payload = last_rows if last_rows else [{"status": "executed", "statementsExecuted": len(executed_stmts), "rowsAffected": total_affected}]
         conv = _call_llm(
@@ -909,28 +964,26 @@ def detect_schema_drift(
     if engine == "postgresql":
         c, _ = _open_pg(saved)
         col_sql = (
-            "SELECT table_name, column_name "
-            "FROM information_schema.columns "
-            "WHERE table_schema NOT IN ('pg_catalog', 'information_schema') "
-            "AND table_name IN ("
-            "  SELECT table_name FROM information_schema.tables "
-            "  WHERE table_schema NOT IN ('pg_catalog', 'information_schema') AND table_type = 'BASE TABLE'"
-            ") "
-            "ORDER BY table_name, ordinal_position"
+            "SELECT c.table_schema, c.table_name, c.column_name "
+            "FROM information_schema.columns c "
+            "JOIN information_schema.tables t ON c.table_schema = t.table_schema AND c.table_name = t.table_name "
+            "WHERE c.table_schema NOT IN ('pg_catalog', 'information_schema') "
+            "AND t.table_type = 'BASE TABLE' "
+            "ORDER BY c.table_schema, c.table_name, c.ordinal_position"
         )
     elif engine == "mssql":
         c = _open_mssql(saved)
         col_sql = (
-            "SELECT c.TABLE_NAME, c.COLUMN_NAME "
+            "SELECT c.TABLE_SCHEMA, c.TABLE_NAME, c.COLUMN_NAME "
             "FROM INFORMATION_SCHEMA.COLUMNS c "
             "JOIN INFORMATION_SCHEMA.TABLES t ON c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME "
             "WHERE t.TABLE_TYPE = 'BASE TABLE' "
-            "ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION"
+            "ORDER BY c.TABLE_SCHEMA, c.TABLE_NAME, c.ORDINAL_POSITION"
         )
     elif engine == "mysql":
         c = _open_mysql(saved)
         col_sql = (
-            "SELECT c.table_name, c.column_name "
+            "SELECT c.table_schema, c.table_name, c.column_name "
             "FROM information_schema.columns c "
             "JOIN information_schema.tables t ON c.table_schema = t.table_schema AND c.table_name = t.table_name "
             "WHERE c.table_schema = DATABASE() AND t.table_type = 'BASE TABLE' "
@@ -939,7 +992,7 @@ def detect_schema_drift(
     elif engine == "oracle":
         c = _open_oracle(saved)
         col_sql = (
-            "SELECT TABLE_NAME, COLUMN_NAME "
+            "SELECT USER, TABLE_NAME, COLUMN_NAME "
             "FROM USER_TAB_COLUMNS "
             "ORDER BY TABLE_NAME, COLUMN_ID"
         )
@@ -947,13 +1000,16 @@ def detect_schema_drift(
         raise RuntimeError(f"Unsupported engine '{engine}'.")
 
     live_cols: dict[str, list[str]] = {}
+    live_schemas: dict[str, str] = {}
     cur_pg_stats: dict[str, dict[str, int]] = {}
     try:
         cur = c.cursor()
         cur.execute(col_sql)
         for r in cur.fetchall():
             vals = list(r.values()) if isinstance(r, dict) else list(r)
-            tname, cname = str(vals[0]), str(vals[1])
+            sname, tname, cname = str(vals[0]), str(vals[1]), str(vals[2])
+            if sname:
+                live_schemas[tname] = sname
             live_cols.setdefault(tname, []).append(cname)
         if engine == "postgresql":
             cur_pg_stats = _fetch_pg_table_stats(cur)
@@ -1010,6 +1066,7 @@ def detect_schema_drift(
         "modified_tables": modified_tables,
         "data_changes": data_changes,
         "drifted_table_ids": drifted_table_ids,
+        "table_schemas": live_schemas,
     }
 
 
@@ -1062,32 +1119,40 @@ def sync_ontology_incremental(
     engine = saved["engine"]
     if engine == "postgresql":
         c, _ = _open_pg(saved)
-        quote = lambda s: f'"{s}"'
     elif engine == "mssql":
         c = _open_mssql(saved)
-        quote = lambda s: f"[{s}]"
     elif engine == "mysql":
         c = _open_mysql(saved)
-        quote = lambda s: f"`{s}`"
     elif engine == "oracle":
         c = _open_oracle(saved)
-        quote = lambda s: f'"{s}"'
     else:
         raise RuntimeError(f"Unsupported engine '{engine}'.")
+    quote = lambda s: _quote_ident(engine, s)
+
+    if model_choice and str(model_choice).strip():
+        ingest_model = _ENGINE_REF.resolve_model_choice(model_choice)
+    else:
+        ingest_model = "openai:gpt-4.1-mini" if _ENGINE_REF.is_openai_configured() else f"gemma:{_ENGINE_REF.LOCAL_LLM_MODEL}"
 
     row_counts = dict(live_info.get("row_counts") or {k: int(len(v)) for k, v in current_dfs.items()})
     pg_stats_snapshot = dict(live_info.get("pg_stats") or {})
+    table_schemas = dict(live_info.get("table_schemas") or {})
+    table_schemas.update(drift.get("table_schemas") or {})
     tables_to_fetch = sorted(set(schema_changed) | set(data_tables))
 
     # Remove dropped tables
     for dt in dropped_tables:
         current_dfs.pop(dt, None)
         row_counts.pop(dt, None)
+        table_schemas.pop(dt, None)
 
+    db_fks_by_table: dict[str, list[dict[str, str]]] = {}
+    db_pks_by_table: dict[str, list[str]] = {}
     try:
         cur = c.cursor()
         for tbl_n in tables_to_fetch:
-            tbl_ref = quote(tbl_n)
+            schema_n = table_schemas.get(tbl_n)
+            tbl_ref = f"{quote(schema_n)}.{quote(tbl_n)}" if schema_n else quote(tbl_n)
             sample_sql = (
                 f"SELECT TOP 50 * FROM {tbl_ref}"
                 if engine == "mssql"
@@ -1111,38 +1176,98 @@ def sync_ontology_incremental(
                     current_dfs[tbl_n] = pd.DataFrame(df_rows, columns=cols)
             except Exception:
                 pass
+        if current_dfs:
+            db_fks_by_table, db_pks_by_table = _introspect_db_constraints(cur, engine, list(current_dfs.keys()))
         if engine == "postgresql":
             pg_stats_snapshot = _fetch_pg_table_stats(cur)
     finally:
         c.close()
 
+    changed_or_dropped = set(dropped_tables) | set(schema_changed)
     records = [
         r for r in (state_ref.get("records") or [])
-        if not (r[1] == "table" and r[0] in set(dropped_tables) | set(schema_changed))
+        if not (r[1] == "table" and r[0] in changed_or_dropped)
     ]
     custom_ontology = [
-        item for item in (state_ref.get("custom_ontology") or [])
-        if not (item.get("kind") == "table" and item.get("id") in set(dropped_tables) | set(schema_changed))
+        dict(item) for item in (state_ref.get("custom_ontology") or [])
+        if not (item.get("kind") == "table" and item.get("id") in changed_or_dropped)
     ]
+
+    cached_kg_spec = next((item.get("kg_spec") for item in custom_ontology if item.get("kind") == "kg_spec"), None) or {}
+    kg_spec = {
+        "inferred_nodes": {
+            k: v for k, v in (cached_kg_spec.get("inferred_nodes") or {}).items()
+            if k not in changed_or_dropped and k in current_dfs
+        },
+        "inferred_edges": [
+            e for e in (cached_kg_spec.get("inferred_edges") or [])
+            if isinstance(e, dict)
+            and e.get("source_table") not in changed_or_dropped
+            and e.get("target_table") not in changed_or_dropped
+            and e.get("source_table") in current_dfs
+            and e.get("target_table") in current_dfs
+        ],
+        "entity_hubs": [
+            h for h in (cached_kg_spec.get("entity_hubs") or [])
+            if isinstance(h, dict)
+            and h.get("table") not in changed_or_dropped
+            and h.get("table") in current_dfs
+        ],
+        "overlaps": list(cached_kg_spec.get("overlaps") or []),
+    }
+
+    overlaps = _ENGINE_REF._detect_overlapping_columns(current_dfs)
+    kg_spec["overlaps"] = overlaps
 
     if schema_changed:
         sub_dfs = {t: current_dfs[t] for t in schema_changed if t in current_dfs}
         if sub_dfs:
-            if model_choice and str(model_choice).strip():
-                ingest_model = _ENGINE_REF.resolve_model_choice(model_choice)
-            else:
-                ingest_model = "openai:gpt-4.1-mini" if _ENGINE_REF.is_openai_configured() else f"gemma:{_ENGINE_REF.LOCAL_LLM_MODEL}"
-            sub_overlaps = _ENGINE_REF._detect_overlapping_columns(current_dfs)
             ddl, summary, meta, prev, _ = _ENGINE_REF._profile_schema_and_ddl(sub_dfs, ingest_model, db_engine=engine)
+            llm_col_semantics: dict[str, Any] = {}
+            if hasattr(_ENGINE_REF, "_subagent_column_descriptions_parallel"):
+                llm_col_semantics, _, _ = _ENGINE_REF._subagent_column_descriptions_parallel(sub_dfs, ingest_model)
+            elif hasattr(_ENGINE_REF, "_subagent_column_describer"):
+                llm_col_semantics, _ = _ENGINE_REF._subagent_column_describer(sub_dfs, summary, prev, ingest_model)
             sub_recs, sub_ont, _, _ = _ENGINE_REF._subagent_ontology_builder(
-                sub_dfs, summary, meta, ddl, prev, sub_overlaps, ingest_model
+                sub_dfs, summary, meta, ddl, prev, overlaps, ingest_model, llm_col_semantics
             )
             records.extend(r for r in sub_recs if r[1] == "table")
             custom_ontology.extend(item for item in sub_ont if item.get("kind") == "table")
 
-    # Fast deterministic KG refresh using cached kg_spec if available
-    kg_spec = next((item.get("kg_spec") for item in custom_ontology if item.get("kind") == "kg_spec"), None) or {}
-    overlaps = _ENGINE_REF._detect_overlapping_columns(current_dfs)
+            _, _, _, sub_kg_spec = _ENGINE_REF._subagent_kg_builder(
+                sub_dfs, summary, prev, overlaps, ingest_model
+            )
+            kg_spec["inferred_nodes"].update(sub_kg_spec.get("inferred_nodes") or {})
+            kg_spec["inferred_edges"].extend(sub_kg_spec.get("inferred_edges") or [])
+            kg_spec["entity_hubs"].extend(sub_kg_spec.get("entity_hubs") or [])
+
+    # Merge declared DB FKs/PKs into custom_ontology table cards & compute cardinality
+    for card in custom_ontology:
+        if card.get("kind") == "table":
+            t_id = card["id"]
+            if t_id in db_fks_by_table:
+                card["foreign_keys"] = _merge_fk_entries(card.get("foreign_keys", []), db_fks_by_table[t_id])
+            if t_id in db_pks_by_table and not card.get("primary_key"):
+                card["primary_key"] = db_pks_by_table[t_id]
+
+    col_sem_by_table = {
+        c["id"]: c.get("column_semantics", {})
+        for c in custom_ontology
+        if c.get("kind") == "table" and c.get("column_semantics")
+    }
+    fk_by_table = {
+        c["id"]: c.get("foreign_keys", [])
+        for c in custom_ontology
+        if c.get("kind") == "table" and c.get("foreign_keys")
+    }
+    if hasattr(_ENGINE_REF, "_infer_fk_cardinality"):
+        fk_by_table = _ENGINE_REF._infer_fk_cardinality(current_dfs, fk_by_table)
+    else:
+        fk_by_table = _infer_fk_cardinality_local(current_dfs, fk_by_table)
+    for card in custom_ontology:
+        if card.get("kind") == "table" and card["id"] in fk_by_table:
+            card["foreign_keys"] = fk_by_table[card["id"]]
+
     is_core = set(_ENGINE_REF.CORE_FLIGHT_SHEETS).issubset(current_dfs.keys())
     G = _ENGINE_REF.build_kg(current_dfs) if is_core else _ENGINE_REF.nx.DiGraph()
     extra_sheets = [s for s in current_dfs.keys() if s not in _ENGINE_REF.CORE_FLIGHT_SHEETS] if is_core else list(current_dfs.keys())
@@ -1153,12 +1278,31 @@ def sync_ontology_incremental(
             kg_spec.get("inferred_nodes") or {},
             kg_spec.get("inferred_edges") or [],
             kg_spec.get("entity_hubs") or [],
-            overlaps,
+            kg_spec.get("overlaps") or overlaps,
             G=G,
             is_core_flight=is_core,
+            column_semantics=col_sem_by_table or None,
         )
+    G.graph["column_semantics"] = col_sem_by_table
+    G.graph["foreign_keys"] = fk_by_table
+    if db_pks_by_table:
+        G.graph["primary_keys"] = db_pks_by_table
 
-    vectors = _ENGINE_REF.embed_texts([r[3] for r in records])
+    for card in custom_ontology:
+        if card.get("kind") == "table":
+            t_id = card["id"]
+            t_nodes = [
+                {"id": str(n), "label": str(d.get("label", n)), "type": str(d.get("type", "Entity"))}
+                for n, d in G.nodes(data=True)
+                if d.get("table") == t_id or str(n).startswith(f"{t_id}#")
+            ][:30]
+            card["held_nodes"] = t_nodes
+            card["kg_nodes"] = [x["id"] for x in t_nodes]
+
+    custom_ontology = [item for item in custom_ontology if item.get("kind") != "kg_spec"]
+    custom_ontology.append({"id": "__kg_spec__", "kind": "kg_spec", "kg_spec": kg_spec})
+
+    vectors = _ENGINE_REF.embed_texts([r[3] for r in records], allow_openai=ingest_model.startswith("openai:"))
     state_ref["dfs"] = current_dfs
     state_ref["records"] = records
     state_ref["vectors"] = vectors
@@ -1169,6 +1313,7 @@ def sync_ontology_incremental(
         "engine": engine,
         "row_counts": row_counts,
         "pg_stats": pg_stats_snapshot,
+        "table_schemas": table_schemas,
     }
 
     return {
@@ -1192,7 +1337,7 @@ def execute_live_select(integration_id: str, sql: str) -> pd.DataFrame:
     clean_sql = (sql or "").strip().rstrip(";").strip()
     if not clean_sql:
         raise ValueError("Empty SQL query.")
-    if not re.match(r"^(SELECT|WITH)\b", clean_sql, re.IGNORECASE):
+    if not _is_readonly_sql(clean_sql, allow_show_explain=False):
         raise ValueError("Only read-only SELECT/WITH queries are allowed in live query mode.")
 
     engine = saved["engine"]
@@ -1248,23 +1393,21 @@ def build_ontology_from_connected_db(
     if engine == "postgresql":
         c, _ = _open_pg(saved)
         list_sql = "SELECT table_schema, table_name FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog', 'information_schema') AND table_type = 'BASE TABLE' ORDER BY table_schema, table_name"
-        quote = lambda s: f'"{s}"'
     elif engine == "mssql":
         c = _open_mssql(saved)
         list_sql = "SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_SCHEMA, TABLE_NAME"
-        quote = lambda s: f"[{s}]"
     elif engine == "mysql":
         c = _open_mysql(saved)
         list_sql = "SELECT table_schema, table_name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE' ORDER BY table_name"
-        quote = lambda s: f"`{s}`"
     elif engine == "oracle":
         c = _open_oracle(saved)
         list_sql = "SELECT USER, TABLE_NAME FROM USER_TABLES ORDER BY TABLE_NAME"
-        quote = lambda s: f'"{s}"'
     else:
         raise RuntimeError(f"Unsupported engine '{engine}'.")
+    quote = lambda s: _quote_ident(engine, s)
 
     table_row_counts: dict[str, int] = {}
+    table_schemas: dict[str, str] = {}
     pg_stats_snapshot: dict[str, dict[str, int]] = {}
     try:
         cur = c.cursor()
@@ -1278,6 +1421,8 @@ def build_ontology_from_connected_db(
             if table_names and tbl_n not in table_names and full_name not in table_names:
                 continue
             target_rows.append((schema_n, tbl_n))
+            if schema_n:
+                table_schemas[tbl_n] = schema_n
 
         _emit(f"Discovered {len(target_rows)} table(s) in {saved.get('database') or engine} (live metadata + sample mode)...")
         for idx, (schema_n, tbl_n) in enumerate(target_rows, start=1):
@@ -1514,6 +1659,7 @@ def build_ontology_from_connected_db(
         "engine": engine,
         "row_counts": table_row_counts,
         "pg_stats": pg_stats_snapshot,
+        "table_schemas": table_schemas,
     }
     _STATE_REF["dfs"] = dfs
     _STATE_REF["records"] = records
