@@ -328,6 +328,74 @@
     .anim-node-b { animation: nodeOrbitB 2.6s ease-in-out infinite; }
     .anim-pulse { animation: nodePulse 1.6s ease-in-out infinite; }
     .anim-edge { animation: edgePulse 1.8s ease-in-out infinite; }
+    @keyframes mcpSpin {
+      to { transform: rotate(360deg); }
+    }
+    .mcp-spinner {
+      display: inline-block;
+      width: 14px;
+      height: 14px;
+      border: 2px solid var(--border);
+      border-top-color: #2563eb;
+      border-radius: 50%;
+      animation: mcpSpin 0.75s linear infinite;
+      flex-shrink: 0;
+    }
+    .toast-msg {
+      position: fixed;
+      top: 18px;
+      right: 20px;
+      z-index: 9999;
+      padding: 10px 16px;
+      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 600;
+      box-shadow: 0 10px 25px rgba(15, 23, 42, 0.16);
+      border: 1px solid #bbf7d0;
+      background: #ecfdf5;
+      color: #065f46;
+      opacity: 0;
+      transform: translateY(-8px);
+      transition: opacity 0.2s ease, transform 0.2s ease;
+      pointer-events: none;
+    }
+    .toast-msg.show { opacity: 1; transform: translateY(0); }
+    .toast-msg.warn { background: #fffbeb; color: #92400e; border-color: #fde68a; }
+    .toast-msg.info { background: #eff6ff; color: #1e40af; border-color: #bfdbfe; }
+    @keyframes mcpSpin {
+      to { transform: rotate(360deg); }
+    }
+    .mcp-spinner {
+      display: inline-block;
+      width: 14px;
+      height: 14px;
+      border: 2px solid var(--border);
+      border-top-color: #2563eb;
+      border-radius: 50%;
+      animation: mcpSpin 0.75s linear infinite;
+      flex-shrink: 0;
+    }
+    .toast-msg {
+      position: fixed;
+      top: 18px;
+      right: 20px;
+      z-index: 9999;
+      padding: 10px 16px;
+      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 600;
+      box-shadow: 0 10px 25px rgba(15, 23, 42, 0.16);
+      border: 1px solid #bbf7d0;
+      background: #ecfdf5;
+      color: #065f46;
+      opacity: 0;
+      transform: translateY(-8px);
+      transition: opacity 0.2s ease, transform 0.2s ease;
+      pointer-events: none;
+    }
+    .toast-msg.show { opacity: 1; transform: translateY(0); }
+    .toast-msg.warn { background: #fffbeb; color: #92400e; border-color: #fde68a; }
+    .toast-msg.info { background: #eff6ff; color: #1e40af; border-color: #bfdbfe; }
     .proc-info {
       display: flex;
       flex-direction: column;
@@ -3752,18 +3820,47 @@
       }
     }
 
+    let toastTimer = null;
+    function showToast(message, variant = "success") {
+      let toast = document.getElementById("appToast");
+      if (!toast) {
+        toast = document.createElement("div");
+        toast.id = "appToast";
+        document.body.appendChild(toast);
+      }
+      toast.className = `toast-msg ${variant}`;
+      toast.textContent = message;
+      requestAnimationFrame(() => toast.classList.add("show"));
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => toast.classList.remove("show"), 3200);
+    }
+
     async function checkSchemaDrift(showStatus = false) {
       try {
         const res = await fetch("/api/mcp/db/drift");
         const drift = await readJsonSafe(res);
-        if (!res.ok) return;
-        renderDriftUi(drift, showStatus && drift.has_drift);
-        if (showStatus && el("askStatus")) {
-          el("askStatus").textContent = drift.has_drift
-            ? `Schema drift detected (${drift.total_changes} change(s)).`
-            : "No schema drift — ontology matches live DB.";
+        if (!res.ok) {
+          if (showStatus) showToast("Failed to check schema drift.", "warn");
+          return;
         }
-      } catch (_) {}
+        renderDriftUi(drift, showStatus && drift.has_drift);
+        if (showStatus) {
+          if (!drift.connected) {
+            showToast("No live MCP database connected.", "info");
+          } else if (drift.has_drift) {
+            showToast(`Drift detected: ${drift.total_changes} change(s) found.`, "warn");
+          } else {
+            showToast("Everything is up to date — no schema or data drift.", "success");
+          }
+          if (el("askStatus")) {
+            el("askStatus").textContent = drift.has_drift
+              ? `Schema drift detected (${drift.total_changes} change(s)).`
+              : "No schema drift — ontology matches live DB.";
+          }
+        }
+      } catch (_) {
+        if (showStatus) showToast("Failed to check schema drift.", "warn");
+      }
     }
 
     async function syncOntologyWithLiveDb() {
@@ -3834,7 +3931,7 @@
     driftPollTimer = setInterval(() => {
       const f = el("statFile") ? el("statFile").textContent : "";
       if (f.startsWith("mcp://")) checkSchemaDrift(false);
-    }, 30000);
+    }, 10000);
 
     init3DGraph();
     loadAllData();
@@ -3957,6 +4054,8 @@
         .replace(/\n/g, "<br>");
     }
 
+    let mcpLoading = false;
+
     function renderMcpChat() {
       el("mcpBuildOntologyBtn").style.display = mcpConnectedId ? "inline-flex" : "none";
       if (el("mcpBuildModelSelect")) {
@@ -4060,6 +4159,29 @@
 
         wrap.appendChild(bubble);
         box.appendChild(wrap);
+      }
+      if (mcpLoading) {
+        const lWrap = document.createElement("div");
+        lWrap.style.display = "flex";
+        lWrap.style.justifyContent = "flex-start";
+        const lBubble = document.createElement("div");
+        lBubble.style.display = "inline-flex";
+        lBubble.style.alignItems = "center";
+        lBubble.style.gap = "8px";
+        lBubble.style.padding = "8px 12px";
+        lBubble.style.borderRadius = "10px";
+        lBubble.style.fontSize = "12.5px";
+        lBubble.style.background = "var(--panel-2)";
+        lBubble.style.color = "var(--muted)";
+        lBubble.style.border = "1px solid var(--border)";
+        const spin = document.createElement("span");
+        spin.className = "mcp-spinner";
+        const lbl = document.createElement("span");
+        lbl.textContent = "Running database operation...";
+        lBubble.appendChild(spin);
+        lBubble.appendChild(lbl);
+        lWrap.appendChild(lBubble);
+        box.appendChild(lWrap);
       }
       box.scrollTop = box.scrollHeight;
       renderMcpHistory();
@@ -4218,6 +4340,7 @@
       mcpMessages.push({ role: "user", content: onlyPass ? "••••••" : maskClientText(raw) });
       el("mcpChatInput").value = "";
       el("mcpSendBtn").disabled = true;
+      mcpLoading = true;
       renderMcpChat();
       try {
         const res = await fetch("/api/mcp/db/chat", {
@@ -4271,6 +4394,7 @@
       } catch (err) {
         mcpMessages.push({ role: "assistant", content: `Error: ${err.message}` });
       } finally {
+        mcpLoading = false;
         el("mcpSendBtn").disabled = false;
         saveMcpSession();
         renderMcpChat();

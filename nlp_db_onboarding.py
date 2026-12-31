@@ -1366,9 +1366,16 @@ def handle_nlp_db_turn(
             "integrationId": connected_integration_id,
         }
         if has_mutation and _STATE_REF is not None and _ENGINE_REF is not None:
-            ont_res = build_ontology_from_connected_db(connected_integration_id, model_choice=model_choice)
+            if _STATE_REF.get("dfs") and _STATE_REF.get("records"):
+                ont_res = sync_ontology_incremental(
+                    connected_integration_id, _STATE_REF, model_choice=model_choice
+                )
+            else:
+                ont_res = build_ontology_from_connected_db(
+                    connected_integration_id, model_choice=model_choice
+                )
             resp_payload["assistantMessage"] = (
-                f"{text}\n\n*(Ontology & Knowledge Graph automatically updated: "
+                f"{text}\n\n*(Ontology & Knowledge Graph automatically synced: "
                 f"{ont_res.get('kg_nodes', 0)} KG nodes, {ont_res.get('kg_edges', 0)} edges.)*"
             )
             resp_payload["ontologyBuilt"] = True
