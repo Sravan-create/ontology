@@ -2694,24 +2694,26 @@ def _synthesize_sql_answer(
         return "No matching records were found for your query.", zero_usage
 
     n_rows = len(df)
-    table_preview = df.head(15).to_string(index=False)
-    if n_rows > 15:
-        table_preview += f"\n... ({n_rows} total rows)"
+    table_preview = df.head(25).to_string(index=False)
+    if n_rows > 25:
+        table_preview += f"\n... ({n_rows} total rows; {n_rows - 25} more rows not shown)"
 
     try:
         active_model = resolve_model_choice(model_name or LLM_MODEL)
         sys_msg = (
             "You are an executive operations & data analyst. "
-            "Given a user question and the exact SQL query result table, write a clear, concise, "
-            "well-structured 1 to 2 sentence answer in natural English. "
+            "Given a user question and the exact SQL query result table, write a clear, "
+            "well-structured answer in natural English. "
+            "When row_count <= 25, list ALL returned items/rows in your prose response without truncating or stopping early. "
+            "When row_count > 25, explicitly state how many more rows are in the table beyond those listed. "
             "Cite exact numbers, IDs, and units from the table. Do NOT mention SQL, tables, or column names literally."
         )
         fb_block = f"\n\n--- ORCHESTRATOR ADVISOR FEEDBACK ---\n{advisor_feedback}" if advisor_feedback else ""
-        user_msg = f"Question: {question}\n\nQuery Result ({n_rows} row(s)):\n{table_preview}{fb_block}"
+        user_msg = f"Question: {question}\n\nQuery Result (row_count={n_rows}):\n{table_preview}{fb_block}"
         if active_model.startswith("anthropic:"):
             api_model = active_model.split(":", 1)[1]
             text, usage = _call_anthropic_messages(
-                sys_msg, user_msg, api_model=api_model, json_mode=False, max_tokens=512
+                sys_msg, user_msg, api_model=api_model, json_mode=False, max_tokens=1024
             )
             if text:
                 return text, usage
@@ -3394,6 +3396,12 @@ def _verifier_ontology_rule_auditor(
 ) -> dict:
     """Agent 1: Deterministic Ontology & KPI Rule Auditor (0ms)."""
     q_low = question.lower()
+    case_sensitive_intent = bool(
+        re.search(
+            r"\b(?:case[\s-]+sensitive|exact[\s-]+(?:casing|match)|raw|unnormalized|without\s+upper|without\s+trim|distinct\s+casing)\b",
+            q_low,
+        )
+    )
     issues = []
     failure_type = None
     rules_set = set(selected_rules or [])
@@ -3427,7 +3435,7 @@ def _verifier_ontology_rule_auditor(
                     issues.append(f"SQL references dead/unused column '{col_name}' (0 real values)")
                     failure_type = "wrong_column"
                 # 2. Expanded requires_trim_upper check
-                if stats.get("requires_trim_upper"):
+                if stats.get("requires_trim_upper") and not case_sensitive_intent:
                     used_in_op = any(
                         re.search(pat, sql_low)
                         for pat in (
@@ -3466,7 +3474,7 @@ def _verifier_ontology_rule_auditor(
                         )
                         failure_type = failure_type or "missing_sentinel"
                 norm_dist = stats.get("normalized_distinct")
-                if norm_dist and res_df is not None and not res_df.empty:
+                if norm_dist and not case_sensitive_intent and res_df is not None and not res_df.empty:
                     if re.search(rf'count\s*\(\s*distinct\s+[^)]*{col_pat}', sql_low):
                         for rcol in res_df.columns:
                             if any(k in str(rcol).lower() for k in ("distinct", "count", "unique")):
@@ -3883,10 +3891,17 @@ def _get_table_columns_and_samples(
     dfs: dict = None,
     db_path: str = DB_PATH,
     column_semantics: dict = None,
+    question: str = "",
 ) -> dict:
     """Build {table: {col: [smart samples], '_column_profile': {...}}} for ONLY selected columns."""
     sample_context = {}
     col_sem_all = column_semantics or {}
+    include_dead = bool(
+        re.search(
+            r"\b(?:null|nulls|empty|blank|missing|dead|unpopulated|unused)\b",
+            (question or "").lower(),
+        )
+    )
     conn = None
     try:
         if dfs is None:
@@ -3905,10 +3920,6 @@ def _get_table_columns_and_samples(
             else:
                 continue
             smart_rows = _extract_smart_sample_rows(sub_df, max_rows=6)
-            sample_obj = {
-                str(c): [r.get(str(c)) for r in smart_rows]
-                for c in sub_df.columns
-            }
             cprof = _compute_column_profile(sub_df, list(sub_df.columns))
             t_sem = col_sem_all.get(t, {})
             for col_name, stats in cprof.items():
@@ -3919,6 +3930,20 @@ def _get_table_columns_and_samples(
                     stats["meaning"] = sem["meaning"]
                 if sem.get("synonyms"):
                     stats["synonyms"] = sem["synonyms"]
+            if not include_dead:
+                dead_cols = {
+                    col_name
+                    for col_name, stats in cprof.items()
+                    if isinstance(stats, dict) and stats.get("is_dead_column")
+                }
+                cprof = {k: v for k, v in cprof.items() if k not in dead_cols}
+            else:
+                dead_cols = set()
+            sample_obj = {
+                str(c): [r.get(str(c)) for r in smart_rows]
+                for c in sub_df.columns
+                if str(c) not in dead_cols
+            }
             sample_obj["_column_profile"] = cprof
             row_cnt = int(len(sub_df))
             sample_obj["_row_count"] = row_cnt
@@ -4126,7 +4151,7 @@ def _run_sql_kg_generator(
         "Return ONLY valid JSON with keys:\n"
         "- 'mode': 'sql' (for counts, averages, percentages, rankings, joins, filtering), "
         "'kg' (for root-cause / multi-hop turnaround chain + unstructured ops_notes reasoning), "
-        "or 'unanswerable' (ONLY if the requested entity, device, metric, or concept does NOT exist in the selected tables/columns — NEVER substitute a different concept, e.g. do NOT treat an animal 'rfid' tag column as 'RFID readers', and NEVER use 'unanswerable' just because a date/filter value is outside `[min, max]` or has 0 matching rows: when the columns exist, ALWAYS use mode == 'sql' and run the SELECT query).\n"
+        "or 'unanswerable' (ONLY if the requested entity, device, metric, or concept does NOT exist in the selected tables/columns — NEVER return 'unanswerable' when non-dead columns in the selected tables match the user's intent; always emit a valid SQL query using the closest matching columns. NEVER substitute a different concept, e.g. do NOT treat an animal 'rfid' tag column as 'RFID readers', and NEVER use 'unanswerable' just because a date/filter value is outside `[min, max]` or has 0 matching rows: when the columns exist, ALWAYS use mode == 'sql' and run the SELECT query).\n"
         f"{dialect_rules}"
         "- 'answer': concise direct answer if mode == 'kg' or mode == 'unanswerable' (for 'unanswerable', state clearly which requested data/column is missing from the loaded tables), else null. "
         "When mode == 'kg' for a root-cause question, trace the full causal chain from the earliest upstream event/ops_note through each flight leg (with delay mins) to the final outcome.\n"
@@ -4975,7 +5000,7 @@ def ask(
         question, selected_tables, table_cols_map, prelim_mode, target_model, join_hints=sel_join_hints, ont_matches=ont_matches,
     )
     sample_context = _get_table_columns_and_samples(
-        selected_tables, selected_cols_map, dfs=dfs, db_path=db_path, column_semantics=col_sem_by_table
+        selected_tables, selected_cols_map, dfs=dfs, db_path=db_path, column_semantics=col_sem_by_table, question=question
     )
     probed_vals = _live_probe_filter_columns(
         question, selected_tables, selected_cols_map, dfs=dfs, db_path=db_path, col_sem_by_table=col_sem_by_table
@@ -5157,7 +5182,7 @@ def ask(
                     if ft in selected_cols_map:
                         selected_cols_map[ft] = list(dict.fromkeys(list(selected_cols_map[ft]) + list(fcs)))
             sample_context = _get_table_columns_and_samples(
-                selected_tables, selected_cols_map, dfs=dfs, db_path=db_path, column_semantics=col_sem_by_table
+                selected_tables, selected_cols_map, dfs=dfs, db_path=db_path, column_semantics=col_sem_by_table, question=question
             )
             probed_vals = _live_probe_filter_columns(
                 question, selected_tables, selected_cols_map, dfs=dfs, db_path=db_path, col_sem_by_table=col_sem_by_table
